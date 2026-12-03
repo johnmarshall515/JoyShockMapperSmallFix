@@ -2,8 +2,6 @@ name: Build JoyShockMapper (Windows, SDL3)
 
 on:
   workflow_dispatch:      # gives you the "Run workflow" button
-  push:
-    branches: [ smallfix ]
 
 jobs:
   build:
