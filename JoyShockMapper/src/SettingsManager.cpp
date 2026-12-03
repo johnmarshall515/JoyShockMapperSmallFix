@@ -23,6 +23,7 @@ void SettingsManager::resetAllSettings()
 			SettingID::AUTOLOAD,
 			SettingID::JSM_DIRECTORY,
 			SettingID::HIDE_MINIMIZED,
+			SettingID::HID_HELPER,
 			SettingID::VIRTUAL_CONTROLLER,
 			SettingID::ADAPTIVE_TRIGGER,
 			SettingID::RUMBLE,
