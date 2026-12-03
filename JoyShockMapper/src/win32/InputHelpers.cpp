@@ -1,6 +1,8 @@
 #include "InputHelpers.h"
 #include <thread>
 #include <mutex>
+#include <filesystem>
+#include <shellapi.h>
 #include <cstdint>
 
 #include <unordered_map>
@@ -29,6 +31,7 @@ namespace HidHelper
 		MSG_BUTTON = 2, // a = button index (0 left, 1 right, 2 middle, 3 back, 4 forward), b = 1 down / 0 up
 		MSG_WHEEL = 3,  // a = detents, positive is up
 		MSG_KEY = 4,    // a = HID keyboard usage, b = 1 down / 0 up
+		MSG_QUIT = 6,   // ask the helper to close
 	};
 
 	static std::mutex lock;
@@ -54,9 +57,11 @@ namespace HidHelper
 		return ensureLocked();
 	}
 
-	static bool send(uint8_t type, int32_t a, int32_t b)
+	static bool send(uint8_t type, int32_t a, int32_t b, bool forceConnect = false)
 	{
 		std::lock_guard<std::mutex> guard(lock);
+		if (forceConnect)
+			nextTry = 0;
 		if (!ensureLocked())
 			return false;
 		Msg m{};
@@ -71,6 +76,18 @@ namespace HidHelper
 			return false;
 		}
 		return true;
+	}
+
+	// Drop the connection (used after asking the helper to quit)
+	static void disconnect()
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (pipe != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(pipe);
+			pipe = INVALID_HANDLE_VALUE;
+		}
+		nextTry = GetTickCount64() + 5000;
 	}
 
 	// Windows virtual-key code -> HID keyboard usage (Keyboard/Keypad page). 0 means "no mapping".
@@ -152,6 +169,88 @@ namespace HidHelper
 		case V_WHEEL_DOWN: return pressed ? send(MSG_WHEEL, -1, 0) : true;
 		}
 		return false;
+	}
+}
+
+// ---- starting and stopping the helper from JSM ----
+static bool hidHelperStartedByJsm = false;
+
+static bool hidHelperIsRunning()
+{
+	// The helper holds a named mutex. If it was started elevated, a normal process may get "access denied"
+	// when opening it, which still proves it exists.
+	HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\JsmHidHelper");
+	if (h)
+	{
+		CloseHandle(h);
+		return true;
+	}
+	return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+HidHelperStart StartHidHelper()
+{
+	if (hidHelperIsRunning())
+		return HidHelperStart::AlreadyRunning;
+
+	// 1. If the user made a scheduled task named JsmHidHelper (see the helper's README), run it: no UAC prompt.
+	{
+		wchar_t cmd[] = L"schtasks.exe /run /tn JsmHidHelper";
+		STARTUPINFOW si{};
+		si.cb = sizeof(si);
+		PROCESS_INFORMATION pi{};
+		if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+		{
+			DWORD code = 1;
+			if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0)
+				GetExitCodeProcess(pi.hProcess, &code);
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+			if (code == 0)
+			{
+				hidHelperStartedByJsm = true;
+				return HidHelperStart::Started;
+			}
+		}
+	}
+
+	// 2. Otherwise start JsmHidHelper.exe from JSM's own folder, asking for administrator rights.
+	wchar_t exePath[MAX_PATH] = {};
+	GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+	std::filesystem::path dir = std::filesystem::path(exePath).parent_path();
+	std::filesystem::path helper = dir / L"JsmHidHelper.exe";
+	if (!std::filesystem::exists(helper))
+		return HidHelperStart::NotFound;
+
+	SHELLEXECUTEINFOW sei{};
+	sei.cbSize = sizeof(sei);
+	sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+	sei.lpVerb = L"runas";
+	sei.lpFile = helper.c_str();
+	sei.lpDirectory = dir.c_str();
+	sei.nShow = SW_SHOWNORMAL;
+	if (!ShellExecuteExW(&sei))
+		return HidHelperStart::Failed;
+	if (sei.hProcess)
+		CloseHandle(sei.hProcess);
+	hidHelperStartedByJsm = true;
+	return HidHelperStart::Started;
+}
+
+void StopHidHelper()
+{
+	if (!hidHelperStartedByJsm)
+		return;
+	hidHelperStartedByJsm = false;
+	// The helper may still be installing its driver, so give its pipe a few seconds to appear.
+	for (int i = 0; i < 30; ++i)
+	{
+		if (HidHelper::send(HidHelper::MSG_QUIT, 0, 0, true))
+		{
+			HidHelper::disconnect();
+			return;
+		}
+		Sleep(100);
 	}
 }
 
