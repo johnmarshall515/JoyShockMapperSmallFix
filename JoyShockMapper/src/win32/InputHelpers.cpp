@@ -1,7 +1,159 @@
 #include "InputHelpers.h"
 #include <thread>
+#include <mutex>
+#include <cstdint>
 
 #include <unordered_map>
+
+// ---------------------------------------------------------------------------------------------
+// Optional virtual HID helper (JsmHidHelper.exe, built on HIDMaestro).
+// When the helper is running, mouse movement, mouse buttons, wheel and keyboard keys are sent to it over a
+// named pipe so Windows sees them as coming from a real keyboard and mouse. If the helper is not running, or a
+// key has no HID equivalent, everything falls back to SendInput exactly as before.
+// ---------------------------------------------------------------------------------------------
+namespace HidHelper
+{
+#pragma pack(push, 1)
+	struct Msg
+	{
+		uint8_t type;
+		uint8_t pad[3];
+		int32_t a;
+		int32_t b;
+	};
+#pragma pack(pop)
+
+	enum : uint8_t
+	{
+		MSG_MOVE = 1,   // a = dx, b = dy
+		MSG_BUTTON = 2, // a = button index (0 left, 1 right, 2 middle, 3 back, 4 forward), b = 1 down / 0 up
+		MSG_WHEEL = 3,  // a = detents, positive is up
+		MSG_KEY = 4,    // a = HID keyboard usage, b = 1 down / 0 up
+	};
+
+	static std::mutex lock;
+	static HANDLE pipe = INVALID_HANDLE_VALUE;
+	static ULONGLONG nextTry = 0;
+
+	// Caller holds the lock
+	static bool ensureLocked()
+	{
+		if (pipe != INVALID_HANDLE_VALUE)
+			return true;
+		ULONGLONG now = GetTickCount64();
+		if (now < nextTry)
+			return false;
+		nextTry = now + 1000; // don't hammer CreateFile when the helper isn't running
+		pipe = CreateFileW(L"\\\\.\\pipe\\JSM_HID_Input", GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+		return pipe != INVALID_HANDLE_VALUE;
+	}
+
+	static bool connected()
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		return ensureLocked();
+	}
+
+	static bool send(uint8_t type, int32_t a, int32_t b)
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (!ensureLocked())
+			return false;
+		Msg m{};
+		m.type = type;
+		m.a = a;
+		m.b = b;
+		DWORD written = 0;
+		if (!WriteFile(pipe, &m, sizeof(m), &written, nullptr) || written != sizeof(m))
+		{
+			CloseHandle(pipe);
+			pipe = INVALID_HANDLE_VALUE;
+			return false;
+		}
+		return true;
+	}
+
+	// Windows virtual-key code -> HID keyboard usage (Keyboard/Keypad page). 0 means "no mapping".
+	static uint8_t vkToHid(uint16_t vk)
+	{
+		if (vk >= 0x41 && vk <= 0x5A) return uint8_t(0x04 + (vk - 0x41));         // A-Z
+		if (vk >= 0x31 && vk <= 0x39) return uint8_t(0x1E + (vk - 0x31));         // 1-9
+		if (vk == 0x30) return 0x27;                                              // 0
+		if (vk >= VK_F1 && vk <= VK_F12) return uint8_t(0x3A + (vk - VK_F1));     // F1-F12
+		if (vk >= VK_F13 && vk <= VK_F24) return uint8_t(0x68 + (vk - VK_F13));   // F13-F24
+		if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9) return uint8_t(0x59 + (vk - VK_NUMPAD1));
+		switch (vk)
+		{
+		case VK_RETURN: return 0x28;
+		case VK_ESCAPE: return 0x29;
+		case VK_BACK: return 0x2A;
+		case VK_TAB: return 0x2B;
+		case VK_SPACE: return 0x2C;
+		case VK_OEM_MINUS: return 0x2D;
+		case VK_OEM_PLUS: return 0x2E;
+		case VK_OEM_4: return 0x2F;
+		case VK_OEM_6: return 0x30;
+		case VK_OEM_5: return 0x31;
+		case VK_OEM_1: return 0x33;
+		case VK_OEM_7: return 0x34;
+		case VK_OEM_3: return 0x35;
+		case VK_OEM_COMMA: return 0x36;
+		case VK_OEM_PERIOD: return 0x37;
+		case VK_OEM_2: return 0x38;
+		case VK_CAPITAL: return 0x39;
+		case VK_SNAPSHOT: return 0x46;
+		case VK_SCROLL: return 0x47;
+		case VK_PAUSE: return 0x48;
+		case VK_INSERT: return 0x49;
+		case VK_HOME: return 0x4A;
+		case VK_PRIOR: return 0x4B;
+		case VK_DELETE: return 0x4C;
+		case VK_END: return 0x4D;
+		case VK_NEXT: return 0x4E;
+		case VK_RIGHT: return 0x4F;
+		case VK_LEFT: return 0x50;
+		case VK_DOWN: return 0x51;
+		case VK_UP: return 0x52;
+		case VK_NUMLOCK: return 0x53;
+		case VK_DIVIDE: return 0x54;
+		case VK_MULTIPLY: return 0x55;
+		case VK_SUBTRACT: return 0x56;
+		case VK_ADD: return 0x57;
+		case VK_NUMPAD0: return 0x62;
+		case VK_DECIMAL: return 0x63;
+		case VK_OEM_102: return 0x64;
+		case VK_APPS: return 0x65;
+		// Modifiers (the helper turns usages 0xE0-0xE7 into modifier bits)
+		case VK_LCONTROL: case VK_CONTROL: return 0xE0;
+		case VK_LSHIFT: case VK_SHIFT: return 0xE1;
+		case VK_LMENU: case VK_MENU: return 0xE2;
+		case VK_LWIN: return 0xE3;
+		case VK_RCONTROL: return 0xE4;
+		case VK_RSHIFT: return 0xE5;
+		case VK_RMENU: return 0xE6;
+		case VK_RWIN: return 0xE7;
+		}
+		return 0;
+	}
+
+	// Returns true if the helper handled the mouse button / wheel event.
+	static bool mouse(uint16_t code, bool pressed)
+	{
+		if (!connected())
+			return false;
+		switch (code)
+		{
+		case VK_LBUTTON: return send(MSG_BUTTON, 0, pressed);
+		case VK_RBUTTON: return send(MSG_BUTTON, 1, pressed);
+		case VK_MBUTTON: return send(MSG_BUTTON, 2, pressed);
+		case VK_XBUTTON1: return send(MSG_BUTTON, 3, pressed);
+		case VK_XBUTTON2: return send(MSG_BUTTON, 4, pressed);
+		case V_WHEEL_UP: return pressed ? send(MSG_WHEEL, 1, 0) : true;   // wheel has no release event
+		case V_WHEEL_DOWN: return pressed ? send(MSG_WHEEL, -1, 0) : true;
+		}
+		return false;
+	}
+}
 
 static float accumulatedX = 0;
 static float accumulatedY = 0;
@@ -58,6 +210,9 @@ unordered_map<WORD, tuple<DWORD, DWORD, DWORD>> mouseMaps = {
 // send mouse button
 int pressMouse(KeyCode vkKey, bool isPressed)
 {
+	if (HidHelper::mouse(vkKey.code, isPressed))
+		return 1;
+
 	// https://docs.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-mouseinput
 	auto val = mouseMaps[vkKey.code];
 
@@ -118,6 +273,12 @@ int pressKey(KeyCode vkKey, bool pressed)
 	if (vkKey.code <= V_WHEEL_DOWN) // Highest mouse ID
 		return pressMouse(vkKey, pressed);
 
+	if (uint8_t hid = HidHelper::vkToHid(vkKey.code))
+	{
+		if (HidHelper::send(HidHelper::MSG_KEY, hid, pressed))
+			return 1;
+	}
+
 	INPUT input;
 	memset(&input, 0, sizeof(INPUT));
 	input.type = INPUT_KEYBOARD;
@@ -154,6 +315,11 @@ void moveMouse(float x, float y)
 	accumulatedX -= applicableX;
 	accumulatedY -= applicableY;
 	//COUT << setprecision(4) << accumulatedX << ' ' << accumulatedY << '\n';
+
+	if (applicableX == 0 && applicableY == 0 && HidHelper::connected())
+		return;
+	if (HidHelper::send(HidHelper::MSG_MOVE, applicableX, applicableY))
+		return;
 
 	INPUT input;
 	input.type = INPUT_MOUSE;
