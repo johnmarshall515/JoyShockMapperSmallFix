@@ -274,29 +274,71 @@ private:
 	}
 
 public:
+	// Sends a raw DualSense output report, but ONLY claims the parts of the controller state that JSM actually
+	// needs to control. Output reports are "last writer wins" per enable bit, so unconditionally asserting the
+	// trigger / rumble / mic bits (as this used to do) overwrites whatever another tool (e.g. DSX) has set.
 	void SendEffect()
 	{
 		if (_ctrlr_type == JS_TYPE_DS)
 		{
 			DS5EffectsState_t effectPacket;
 			memset(&effectPacket, 0, sizeof(effectPacket));
+			bool send = false;
 
-			// Add adaptive trigger data
-			effectPacket.ucEnableBits1 |= 0x08 | 0x04; // Enable left and right trigger effect respectively
-			LoadTriggerEffect(effectPacket.rgucLeftTriggerEffect, &_leftTriggerEffect);
-			LoadTriggerEffect(effectPacket.rgucRightTriggerEffect, &_rightTriggerEffect);
+			// Adaptive triggers: claim a trigger only while JSM has a real effect on it, plus one final
+			// "release" packet when the effect goes back to default.
+			bool leftActive = _leftTriggerEffect.mode != AdaptiveTriggerMode::ON;
+			bool rightActive = _rightTriggerEffect.mode != AdaptiveTriggerMode::ON;
+			if (leftActive || _leftTriggerClaimed)
+			{
+				effectPacket.ucEnableBits1 |= 0x08; // Enable left trigger effect
+				LoadTriggerEffect(effectPacket.rgucLeftTriggerEffect, &_leftTriggerEffect);
+				_leftTriggerClaimed = leftActive;
+				send = true;
+			}
+			if (rightActive || _rightTriggerClaimed)
+			{
+				effectPacket.ucEnableBits1 |= 0x04; // Enable right trigger effect
+				LoadTriggerEffect(effectPacket.rgucRightTriggerEffect, &_rightTriggerEffect);
+				_rightTriggerClaimed = rightActive;
+				send = true;
+			}
 
-			// Add current rumbling data
-			effectPacket.ucEnableBits1 |= 0x01 | 0x02;
-			effectPacket.ucRumbleLeft = _big_rumble >> 8;
-			effectPacket.ucRumbleRight = _small_rumble >> 8;
+			// Rumble: only while rumbling, plus one final zero packet.
+			bool rumbling = _big_rumble != 0 || _small_rumble != 0;
+			if (rumbling || _rumbleClaimed)
+			{
+				effectPacket.ucEnableBits1 |= 0x01 | 0x02;
+				effectPacket.ucRumbleLeft = _big_rumble >> 8;
+				effectPacket.ucRumbleRight = _small_rumble >> 8;
+				_rumbleClaimed = rumbling;
+				send = true;
+			}
 
-			// Add current mic light
-			effectPacket.ucEnableBits2 |= 0x01;      /* Enable microphone light */
-			effectPacket.ucMicLightMode = _micLight; /* Bitmask, 0x00 = off, 0x01 = solid, 0x02 = pulse */
+			// Mic light: only if JSM has ever turned it on, plus one final "off" packet.
+			if (_micLight != 0 || _micLightClaimed)
+			{
+				effectPacket.ucEnableBits2 |= 0x01;      /* Enable microphone light */
+				effectPacket.ucMicLightMode = _micLight; /* Bitmask, 0x00 = off, 0x01 = solid, 0x02 = pulse */
+				_micLightClaimed = _micLight != 0;
+				send = true;
+			}
 
-			// Send to controller
-			SDL_SendGamepadEffect(_sdlController, &effectPacket, sizeof(effectPacket));
+			if (send)
+			{
+				SDL_SendGamepadEffect(_sdlController, &effectPacket, sizeof(effectPacket));
+				_lastEffectSendTick = SDL_GetTicks();
+			}
+		}
+	}
+
+	// Periodically refresh effects JSM owns, in case something else reset them. Does nothing if JSM owns nothing.
+	void RefreshEffectIfNeeded()
+	{
+		if ((_leftTriggerClaimed || _rightTriggerClaimed || _micLightClaimed) &&
+		  SDL_GetTicks() - _lastEffectSendTick >= 1000)
+		{
+			SendEffect();
 		}
 	}
 
@@ -312,6 +354,12 @@ public:
 	AdaptiveTriggerSetting _leftTriggerEffect;
 	AdaptiveTriggerSetting _rightTriggerEffect;
 	uint8_t _micLight = 0;
+	bool _leftTriggerClaimed = false;
+	bool _rightTriggerClaimed = false;
+	bool _rumbleClaimed = false;
+	bool _micLightClaimed = false;
+	bool _rumbleSentNonZero = false;
+	Uint64 _lastEffectSendTick = 0;
 	SDL_Gamepad *_sdlController = nullptr;
 	TOUCH_STATE _prevTouchState;
 };
@@ -523,8 +571,19 @@ public:
 					g_touch_callback(iter->first, touch, iter->second->_prevTouchState, tick_time);
 					iter->second->_prevTouchState = touch;
 				}
-				// Perform rumble
-				SDL_RumbleGamepad(iter->second->_sdlController, iter->second->_big_rumble, iter->second->_small_rumble, Uint32(tick_time + 5));
+				// Perform rumble. SDL needs a refresh every tick while rumbling, but when idle we must NOT keep
+				// calling it: with 0/0 the SDL3 PS5 driver sends an output report every call (toggling audio
+				// haptics), which fights with other tools such as DSX. Send one stop command, then go quiet.
+				{
+					ControllerDevice *dev = iter->second;
+					bool rumbling = dev->_big_rumble != 0 || dev->_small_rumble != 0;
+					if (rumbling || dev->_rumbleSentNonZero)
+					{
+						SDL_RumbleGamepad(dev->_sdlController, dev->_big_rumble, dev->_small_rumble, Uint32(tick_time + 5));
+						dev->_rumbleSentNonZero = rumbling;
+					}
+					dev->RefreshEffectIfNeeded();
+				}
 			}
 		}
 
@@ -1050,8 +1109,8 @@ public:
 			// Update active trigger effect
 			_controllerMap[deviceId]->_leftTriggerEffect = _leftTriggerEffect;
 			_controllerMap[deviceId]->_rightTriggerEffect = _rightTriggerEffect;
+			_controllerMap[deviceId]->SendEffect();
 		}
-		_controllerMap[deviceId]->SendEffect();
 	}
 
 	virtual void SetMicLight(int deviceId, uint8_t mode) override
