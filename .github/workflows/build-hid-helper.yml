@@ -1,0 +1,27 @@
+name: Build JsmHidHelper
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Check HIDMaestro.Core.dll is present
+        shell: pwsh
+        run: |
+          if (-not (Test-Path JsmHidHelper/lib/HIDMaestro.Core.dll)) { throw "Add JsmHidHelper/lib/HIDMaestro.Core.dll to the repo first." }
+
+      - name: Publish
+        run: dotnet publish JsmHidHelper/JsmHidHelper.csproj -c Release -o out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JsmHidHelper
+          path: out/JsmHidHelper.exe
