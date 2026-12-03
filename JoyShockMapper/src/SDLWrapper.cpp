@@ -332,13 +332,17 @@ public:
 		}
 	}
 
-	// Periodically refresh effects JSM owns, in case something else reset them. Does nothing if JSM owns nothing.
+	// Periodically refresh effects JSM owns (TRIGGER_REFRESH_TIME), in case something else reset them.
+	// Does nothing if JSM owns nothing.
 	void RefreshEffectIfNeeded()
 	{
-		if ((_leftTriggerClaimed || _rightTriggerClaimed || _micLightClaimed) &&
-		  SDL_GetTicks() - _lastEffectSendTick >= 1000)
+		if (_leftTriggerClaimed || _rightTriggerClaimed || _micLightClaimed)
 		{
-			SendEffect();
+			float refreshMs = SettingsManager::get<float>(SettingID::TRIGGER_REFRESH_TIME)->value();
+			if (refreshMs > 0.f && float(SDL_GetTicks() - _lastEffectSendTick) >= refreshMs)
+			{
+				SendEffect();
+			}
 		}
 	}
 
