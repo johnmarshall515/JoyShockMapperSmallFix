@@ -171,6 +171,15 @@ void ShowConsole();
 
 void ReleaseConsole();
 
+#ifdef _WIN32
+// Optional helper program (JsmHidHelper.exe) that provides a virtual keyboard and mouse.
+enum class HidHelperStart { Started, AlreadyRunning, NotFound, Failed };
+// Starts the helper if it is not already running. Remembers whether JSM started it.
+HidHelperStart StartHidHelper();
+// Asks the helper to close, but only if JSM was the one that started it.
+void StopHidHelper();
+#endif
+
 bool IsVisible();
 
 bool isConsoleMinimized();
