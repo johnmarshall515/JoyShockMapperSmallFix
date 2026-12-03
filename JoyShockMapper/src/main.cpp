@@ -1720,6 +1720,36 @@ bool do_NO_GYRO_BUTTON()
 	return true;
 }
 
+static void onHidHelperChange(Switch newValue)
+{
+#ifdef _WIN32
+	if (newValue == Switch::ON)
+	{
+		switch (StartHidHelper())
+		{
+		case HidHelperStart::Started:
+			COUT << "Starting JsmHidHelper. Accept the administrator prompt if Windows asks.\n";
+			break;
+		case HidHelperStart::AlreadyRunning:
+			COUT << "JsmHidHelper is already running.\n";
+			break;
+		case HidHelperStart::NotFound:
+			CERR << "JsmHidHelper.exe was not found next to JoyShockMapper.exe.\n";
+			break;
+		case HidHelperStart::Failed:
+			CERR << "JsmHidHelper could not be started (was the administrator prompt declined?).\n";
+			break;
+		}
+	}
+	else if (newValue == Switch::OFF)
+	{
+		StopHidHelper();
+	}
+#else
+	CERR << "HID_HELPER is only supported on Windows.\n";
+#endif
+}
+
 bool do_RESET_MAPPINGS(CmdRegistry *registry)
 {
 	COUT << "Resetting all mappings to defaults\n";
@@ -2036,6 +2066,9 @@ void beforeShowTrayMenu()
 // Perform all cleanup tasks when JSM is exiting
 void cleanUp()
 {
+#ifdef _WIN32
+	StopHidHelper();
+#endif
 	Telemetry::Shutdown();
 	if (tray)
 	{
@@ -3173,6 +3206,13 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	SettingsManager::add(SettingID::HIDE_MINIMIZED, hide_minimized);
 	commandRegistry->add((new JSMAssignment<Switch>("HIDE_MINIMIZED", *hide_minimized))
 	                       ->setHelp("JSM will be hidden in the notification area when minimized if this setting is ON. Otherwise it stays in the taskbar."));
+
+	auto hid_helper = new JSMVariable<Switch>(Switch::OFF);
+	hid_helper->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	hid_helper->addOnChangeListener(&onHidHelperChange);
+	SettingsManager::add(SettingID::HID_HELPER, hid_helper);
+	commandRegistry->add((new JSMAssignment<Switch>("HID_HELPER", *hid_helper))
+	                       ->setHelp("Windows only. When ON, JoyShockMapper starts JsmHidHelper.exe (found next to JoyShockMapper.exe) so keyboard and mouse input is sent through a virtual keyboard and mouse. When OFF, or when JSM closes, JSM closes the helper again, but only if JSM was the one that started it. Put HID_HELPER = ON in OnStartup.txt to use it every time. This setting is not reset by RESET_MAPPINGS."));
 
 	auto virtual_controller = new JSMVariable<ControllerScheme>(ControllerScheme::NONE);
 	virtual_controller->setFilter(&updateVirtualController);
