@@ -3071,6 +3071,12 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	commandRegistry->add((new JSMAssignment<float>("TICK_TIME", *tick_time))
 	                       ->setHelp("Sets the time in milliseconds that JoyShockMaper waits before reading from each controller again."));
 
+	auto trigger_refresh_time = new JSMSetting<float>(SettingID::TRIGGER_REFRESH_TIME, 1000.0f);
+	trigger_refresh_time->setFilter(&filterPositive);
+	SettingsManager::add(trigger_refresh_time);
+	commandRegistry->add((new JSMAssignment<float>("TRIGGER_REFRESH_TIME", *trigger_refresh_time))
+	                       ->setHelp("DualSense only. How often, in milliseconds, JoyShockMapper re-sends the adaptive trigger effects it is controlling, in case another program (such as DSX) overwrote them. Use a small value like 10 to make JSM win over another program that is also sending trigger effects. Use the default of 1000 to coexist more gently. Use 0 to never re-send. JSM only ever sends trigger data while it has a trigger effect set, so this has no effect if you leave the triggers to the other program."));
+
 	auto light_bar = new JSMSetting<Color>(SettingID::LIGHT_BAR, 0xFFFFFF);
 	// light_bar needs no filter or listener. The callback polls and updates the color.
 	SettingsManager::add(light_bar);
