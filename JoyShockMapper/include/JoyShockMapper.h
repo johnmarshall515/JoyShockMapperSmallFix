@@ -223,6 +223,7 @@ enum class SettingID
 	HOLD_PRESS_TIME,
 	TICK_TIME,
 	TRIGGER_REFRESH_TIME,
+	TICK_ADAPTIVE_SPIN,
 	SIM_PRESS_WINDOW, // Unchorded setting
 	DBL_PRESS_WINDOW, // Unchorded setting
 	GRID_SIZE,        // Unchorded setting
