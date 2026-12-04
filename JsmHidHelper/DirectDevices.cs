@@ -156,12 +156,12 @@ sealed class DirectDevices : IDisposable
     private static extern bool SetKernelObjectSecurity(IntPtr handle, uint securityInformation, IntPtr securityDescriptor);
 }
 
-/// <summary>The control pipe JSM uses to ask for the direct-mode devices.</summary>
+/// <summary>The control pipe: JSM asks here for the direct-mode devices ('D'), and --quit closes the helper ('Q').</summary>
 static class DirectControlServer
 {
     private const string PipeName = "JSM_HID_Control";
 
-    public static void Run(DirectDevices direct, PipeSecurity security, CancellationToken ct)
+    public static void Run(DirectDevices direct, PipeSecurity security, CancellationToken ct, Action requestExit)
     {
         var request = new byte[1];
         while (!ct.IsCancellationRequested)
@@ -172,7 +172,11 @@ static class DirectControlServer
             {
                 server.WaitForConnectionAsync(ct).GetAwaiter().GetResult();
                 int n = server.ReadAsync(request, 0, 1, ct).GetAwaiter().GetResult();
-                if (n == 1 && request[0] == (byte)'D')
+                if (n == 1 && request[0] == (byte)'Q')
+                {
+                    requestExit(); // "JsmHidHelper.exe --quit"
+                }
+                else if (n == 1 && request[0] == (byte)'D')
                 {
                     var (status, mouse, keyboard) = direct.Ensure();
                     var reply = new byte[12];
