@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <!-- WinExe: no console window and no UI at all. The helper just runs hidden in the background. -->
     <OutputType>WinExe</OutputType>
     <AssemblyName>JsmHidHelper</AssemblyName>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
-    <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationManifest>app.manifest</ApplicationManifest>
