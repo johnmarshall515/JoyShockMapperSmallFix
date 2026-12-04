@@ -1,12 +1,17 @@
-// JsmHidHelper: owns one virtual mouse and one virtual keyboard (HIDMaestro) and feeds them with the input
-// that JoyShockMapper sends over the named pipe \\.\pipe\JSM_HID_Input. Lives in the system tray.
+// JsmHidHelper: owns the virtual keyboard and mouse devices (HIDMaestro) for JoyShockMapper. Runs hidden, with no
+// window and no tray icon. JSM starts it and closes it (HID_HELPER = ON in JSM's OnStartup.txt), or you can close
+// it yourself by running  JsmHidHelper.exe --quit
 //
-// Wire format, 12 bytes little-endian: byte type, 3 bytes padding, int32 a, int32 b
+// Two pipes:
+//   \\.\pipe\JSM_HID_Input    the normal path: JSM sends input here and the helper plays it on its virtual devices.
+//   \\.\pipe\JSM_HID_Control  direct mode (see DirectDevices.cs), plus 'Q' = quit.
+//
+// Input pipe wire format, 12 bytes little-endian: byte type, 3 bytes padding, int32 a, int32 b
 //   1 MOVE    a = dx, b = dy
 //   2 BUTTON  a = button index (0 left, 1 right, 2 middle, 3 back, 4 forward), b = 1 down / 0 up
 //   3 WHEEL   a = detents (positive up)
 //   4 KEY     a = HID keyboard usage, b = 1 down / 0 up   (usages 0xE0-0xE7 are the modifier keys)
-//   6 QUIT    ask the helper to close (sent by JSM when it started the helper and is closing)
+//   6 QUIT    close the helper
 
 using System.Buffers.Binary;
 using System.Diagnostics;
@@ -14,7 +19,6 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
-using System.Windows.Forms;
 using HIDMaestro;
 
 namespace JsmHidHelper;
@@ -26,106 +30,61 @@ static class Program
     private const string KeyboardProfileId = "keychron-q6";
     private const int MessageSize = 12;
 
-    [STAThread]
-    static int Main()
+    static int Main(string[] args)
     {
+        if (args.Contains("--quit"))
+            return AskRunningHelperToQuit();
+
         using var singleInstance = new Mutex(true, @"Global\JsmHidHelper", out bool isFirst);
         if (!isFirst)
             return 1; // already running: exit quietly (JSM may try to start it again)
 
         if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))
         {
-            MessageBox.Show("JSM HID Helper must run as administrator.", "JSM HID Helper",
-                MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Fatal("JSM HID Helper must run as administrator.");
             return 1;
         }
 
-        // This is a latency-sensitive background app with no window. Stop Windows from treating it as
+        // This is a latency-sensitive background program with no window. Stop Windows from treating it as
         // low-priority "efficiency mode" work, which causes occasional input delays.
         DisablePowerThrottling();
         try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; } catch { }
-
-        Application.EnableVisualStyles();
-        SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-        var ui = SynchronizationContext.Current!;
+        Thread.CurrentThread.Priority = ThreadPriority.Highest;
 
         using var cts = new CancellationTokenSource();
-        var menu = new ContextMenuStrip();
-        var statusItem = new ToolStripMenuItem("Starting...") { Enabled = false };
-        var latencyItem = new ToolStripMenuItem("Latency: no data yet") { Enabled = false };
-        var exitItem = new ToolStripMenuItem("Exit");
-        menu.Items.Add(statusItem);
-        menu.Items.Add(latencyItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(exitItem);
-
-        using var tray = new NotifyIcon
+        try
         {
-            Icon = System.Drawing.SystemIcons.Application,
-            Text = "JSM HID Helper: starting",
-            ContextMenuStrip = menu,
-            Visible = true,
-        };
-
-        // Trim memory while idle (no input for a minute). Never trims while JSM is actively sending input.
-        using var trimTimer = new System.Windows.Forms.Timer { Interval = 60000 };
-        trimTimer.Tick += (_, _) =>
-        {
-            if (Environment.TickCount64 - Worker.LastInputTick > 60000) TrimMemory();
-        };
-        trimTimer.Start();
-
-        void SetStatus(string text) => ui.Post(_ =>
-        {
-            statusItem.Text = text;
-            string full = "JSM HID Helper: " + text;
-            tray.Text = full.Length > 63 ? full[..63] : full; // NotifyIcon limit
-        }, null);
-
-        Thread? workerRef = null;
-        int exiting = 0;
-        void BeginExit()
-        {
-            if (Interlocked.Exchange(ref exiting, 1) != 0) return;
-            exitItem.Enabled = false;
-            SetStatus("Closing...");
-            cts.Cancel();
-            // Let the worker release the virtual devices cleanly, then quit.
-            Task.Run(() =>
-            {
-                workerRef?.Join(15000);
-                ui.Post(_ => Application.Exit(), null);
-            });
+            Worker.Run(cts.Token, () => cts.Cancel());
         }
-
-        void SetLatency(string text) => ui.Post(_ => latencyItem.Text = text, null);
-
-        var worker = new Thread(() =>
+        catch (Exception e)
         {
-            try
-            {
-                Worker.Run(cts.Token, SetStatus, SetLatency, () => ui.Post(_ => BeginExit(), null));
-            }
-            catch (Exception e)
-            {
-                ui.Post(_ =>
-                {
-                    MessageBox.Show("JSM HID Helper stopped:\n\n" + e.Message, "JSM HID Helper",
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    Application.Exit();
-                }, null);
-            }
-        })
-        { Name = "JsmHidWorker", Priority = ThreadPriority.Highest };
-        workerRef = worker;
-        worker.Start();
-
-        exitItem.Click += (_, _) => BeginExit();
-
-        Application.Run();
-        tray.Visible = false;
+            Fatal("JSM HID Helper stopped:\n\n" + e.Message);
+            return 1;
+        }
         return 0;
     }
+
+    // Used by "JsmHidHelper.exe --quit": ask the running helper to close.
+    private static int AskRunningHelperToQuit()
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", "JSM_HID_Control", PipeDirection.InOut);
+            client.Connect(3000);
+            client.WriteByte((byte)'Q');
+            client.Flush();
+            return 0;
+        }
+        catch
+        {
+            return 1; // not running
+        }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr window, string text, string caption, uint type);
+
+    private static void Fatal(string message) => MessageBoxW(IntPtr.Zero, message, "JSM HID Helper", 0x10 /* error icon */);
 
     // ---- memory trimming ----
     [DllImport("kernel32.dll")]
@@ -175,17 +134,16 @@ static class Program
         catch { }
     }
 
-    // ---- the pipe server / HIDMaestro worker ----
+    // ---- the pipe servers / HIDMaestro worker ----
     private static class Worker
     {
         // When the helper last received input over the pipe (used to trim memory only while it is idle).
-        public static long LastInputTick = Environment.TickCount64;
+        private static long _lastInputTick = Environment.TickCount64;
 
-        public static void Run(CancellationToken ct, Action<string> setStatus, Action<string> setLatency, Action requestExit)
+        public static void Run(CancellationToken ct, Action requestExit)
         {
             using var ctx = new HMContext();
             ctx.LoadDefaultProfiles();
-            setStatus("Installing / checking driver...");
             ctx.InstallDriver();
 
             var mouseProfile = ctx.GetProfile(MouseProfileId)
@@ -207,22 +165,27 @@ static class Program
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Allow));
 
-            // Direct mode: JSM may ask over a second pipe for devices it can write to itself.
+            // Direct mode and the quit command arrive on a second pipe.
             using var direct = new DirectDevices(ctx);
             using var controlCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var controlThread = new Thread(() =>
             {
-                try { DirectControlServer.Run(direct, security, controlCts.Token); } catch { }
+                try { DirectControlServer.Run(direct, security, controlCts.Token, requestExit); } catch { }
             })
             { Name = "JsmHidControl", IsBackground = true };
             controlThread.Start();
+
+            // Trim memory whenever no input has arrived for a minute.
+            using var trimTimer = new Timer(_ =>
+            {
+                if (Environment.TickCount64 - Volatile.Read(ref _lastInputTick) > 60000) TrimMemory();
+            }, null, 60000, 60000);
 
             TrimMemory(); // startup allocations are no longer needed
 
             var buf = new byte[4096];
             while (!ct.IsCancellationRequested)
             {
-                setStatus("Waiting for JoyShockMapper");
                 using var server = NamedPipeServerStreamAcl.Create(PipeName, PipeDirection.In, 1,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 0, security);
                 try
@@ -234,10 +197,7 @@ static class Program
                     break;
                 }
 
-                setStatus("JoyShockMapper connected");
                 bool quit = false;
-                long lastReport = Stopwatch.GetTimestamp();
-                long reads = 0, catchUps = 0;
                 try
                 {
                     int have = 0;
@@ -249,10 +209,9 @@ static class Program
                         int n = server.ReadAsync(buf, have, buf.Length - have, ct).GetAwaiter().GetResult();
                         if (n == 0) break;
                         have += n;
-                        reads++;
-                        LastInputTick = Environment.TickCount64;
+                        Volatile.Write(ref _lastInputTick, Environment.TickCount64);
 
-                        int off = 0, moves = 0;
+                        int off = 0;
                         long dx = 0, dy = 0;
                         while (have - off >= MessageSize)
                         {
@@ -265,7 +224,6 @@ static class Program
                             {
                                 dx += a; // merge consecutive movement into one report
                                 dy += b;
-                                moves++;
                             }
                             else if (type == 6)
                             {
@@ -279,31 +237,23 @@ static class Program
                             }
                         }
                         input.Move(ref dx, ref dy);
-                        if (moves > 1) catchUps++;
 
                         if (off > 0)
                         {
                             Buffer.BlockCopy(buf, off, buf, 0, have - off);
                             have -= off;
                         }
-
-                        long now = Stopwatch.GetTimestamp();
-                        if (now - lastReport >= 10 * Stopwatch.Frequency)
-                        {
-                            var (avgMs, maxMs, count) = input.TakeStats();
-                            if (count > 0)
-                                setLatency($"Report time (10 s): avg {avgMs:F2} ms, max {maxMs:F2} ms, caught up {catchUps}/{reads}");
-                            catchUps = 0;
-                            reads = 0;
-                            lastReport = now;
-                        }
                     }
                 }
                 catch (OperationCanceledException) { }
                 catch (IOException) { }
 
-                if (quit) requestExit();
                 input.ReleaseAll(); // never leave a key or button stuck down
+                if (quit)
+                {
+                    requestExit();
+                    break;
+                }
                 TrimMemory();
             }
 
@@ -320,16 +270,6 @@ sealed class VirtualInput(HMController mouse, HMController keyboard)
     private HMKeyModifiers _modifiers = HMKeyModifiers.None;
     private readonly List<HMKey> _keys = new();
 
-    private long _sumTicks, _maxTicks, _count;
-
-    public (double AvgMs, double MaxMs, long Count) TakeStats()
-    {
-        double ms = 1000.0 / Stopwatch.Frequency;
-        var result = _count == 0 ? (0.0, 0.0, 0L) : (_sumTicks * ms / _count, _maxTicks * ms, _count);
-        _sumTicks = _maxTicks = _count = 0;
-        return result;
-    }
-
     public void Move(ref long dx, ref long dy)
     {
         if (dx == 0 && dy == 0) return;
@@ -339,12 +279,7 @@ sealed class VirtualInput(HMController mouse, HMController keyboard)
         dy = 0;
         try
         {
-            long t0 = Stopwatch.GetTimestamp();
             mouse.SubmitMouse(new HMMouseState { Buttons = _buttons, X = x, Y = y });
-            long dt = Stopwatch.GetTimestamp() - t0;
-            _sumTicks += dt;
-            if (dt > _maxTicks) _maxTicks = dt;
-            _count++;
         }
         catch (Exception e)
         {
