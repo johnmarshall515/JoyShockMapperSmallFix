@@ -25,6 +25,7 @@ void SettingsManager::resetAllSettings()
 			SettingID::HIDE_MINIMIZED,
 			SettingID::HID_HELPER,
 			SettingID::HID_DIRECT,
+			SettingID::TICK_ADAPTIVE_SPIN,
 			SettingID::VIRTUAL_CONTROLLER,
 			SettingID::ADAPTIVE_TRIGGER,
 			SettingID::RUMBLE,
