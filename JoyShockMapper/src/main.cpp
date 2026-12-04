@@ -1720,6 +1720,23 @@ bool do_NO_GYRO_BUTTON()
 	return true;
 }
 
+static void onHidDirectChange(Switch newValue)
+{
+#ifdef _WIN32
+	if (newValue == Switch::ON)
+	{
+		COUT << "HID_DIRECT: connecting to JsmHidHelper (needs HID_HELPER = ON or a running helper)...\n";
+		HidDirectEnable(true);
+	}
+	else if (newValue == Switch::OFF)
+	{
+		HidDirectEnable(false);
+	}
+#else
+	CERR << "HID_DIRECT is only supported on Windows.\n";
+#endif
+}
+
 static void onHidHelperChange(Switch newValue)
 {
 #ifdef _WIN32
@@ -3213,6 +3230,13 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	SettingsManager::add(SettingID::HID_HELPER, hid_helper);
 	commandRegistry->add((new JSMAssignment<Switch>("HID_HELPER", *hid_helper))
 	                       ->setHelp("Windows only. When ON, JoyShockMapper starts JsmHidHelper.exe (found next to JoyShockMapper.exe) so keyboard and mouse input is sent through a virtual keyboard and mouse. When OFF, or when JSM closes, JSM closes the helper again, but only if JSM was the one that started it. Put HID_HELPER = ON in OnStartup.txt to use it every time. This setting is not reset by RESET_MAPPINGS."));
+
+	auto hid_direct = new JSMVariable<Switch>(Switch::OFF);
+	hid_direct->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	hid_direct->addOnChangeListener(&onHidDirectChange);
+	SettingsManager::add(SettingID::HID_DIRECT, hid_direct);
+	commandRegistry->add((new JSMAssignment<Switch>("HID_DIRECT", *hid_direct))
+	                       ->setHelp("Windows only. Needs JsmHidHelper (see HID_HELPER). When ON, JoyShockMapper writes mouse and keyboard input straight to the virtual devices instead of sending it through the helper, which uses far less CPU. If anything goes wrong it falls back to the normal path by itself. Set it OFF to go back. This setting is not reset by RESET_MAPPINGS."));
 
 	auto virtual_controller = new JSMVariable<ControllerScheme>(ControllerScheme::NONE);
 	virtual_controller->setFilter(&updateVirtualController);
