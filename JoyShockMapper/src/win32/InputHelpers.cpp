@@ -6,6 +6,11 @@
 #include <cstdint>
 
 #include <unordered_map>
+#include <deque>
+#include <vector>
+#include <atomic>
+#include <algorithm>
+#include <iostream>
 
 // ---------------------------------------------------------------------------------------------
 // Optional virtual HID helper (JsmHidHelper.exe, built on HIDMaestro).
@@ -13,6 +18,20 @@
 // named pipe so Windows sees them as coming from a real keyboard and mouse. If the helper is not running, or a
 // key has no HID equivalent, everything falls back to SendInput exactly as before.
 // ---------------------------------------------------------------------------------------------
+
+// Defined further down: is JsmHidHelper running?
+static bool hidHelperIsRunning();
+
+// Direct-mode routing (defined further down)
+namespace HidDirect
+{
+	static bool active();
+	static void move(int dx, int dy);
+	static void button(int index, bool down);
+	static void wheel(int detents);
+	static void key(uint8_t usage, bool down);
+}
+
 namespace HidHelper
 {
 #pragma pack(push, 1)
@@ -156,6 +175,20 @@ namespace HidHelper
 	// Returns true if the helper handled the mouse button / wheel event.
 	static bool mouse(uint16_t code, bool pressed)
 	{
+		if (HidDirect::active())
+		{
+			switch (code)
+			{
+			case VK_LBUTTON: HidDirect::button(0, pressed); return true;
+			case VK_RBUTTON: HidDirect::button(1, pressed); return true;
+			case VK_MBUTTON: HidDirect::button(2, pressed); return true;
+			case VK_XBUTTON1: HidDirect::button(3, pressed); return true;
+			case VK_XBUTTON2: HidDirect::button(4, pressed); return true;
+			case V_WHEEL_UP: if (pressed) HidDirect::wheel(1); return true;
+			case V_WHEEL_DOWN: if (pressed) HidDirect::wheel(-1); return true;
+			}
+			return false;
+		}
 		if (!connected())
 			return false;
 		switch (code)
@@ -170,6 +203,398 @@ namespace HidHelper
 		}
 		return false;
 	}
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Direct mode (HID_DIRECT = ON). JSM writes its own mouse and keyboard reports straight into HIDMaestro's shared
+// memory, with no helper process in the path. JsmHidHelper only creates the two virtual devices and loosens the
+// permissions on their shared memory (see its DirectDevices.cs); JSM asks for them over \\.\pipe\JSM_HID_Control.
+//
+// The shared-memory layout and the writing rules follow HIDMaestro's SharedMemoryIO.cs, through the FlexInput
+// project's port of it (MIT license). A device's input section is a single slot holding only the LATEST report,
+// so a second report written before the driver has read the first one would overwrite it and lose that movement
+// or key press. To prevent that, a report is only written once the driver has acknowledged the previous one;
+// anything that arrives sooner waits in a small queue (movement is merged) and goes out as soon as it can.
+// ---------------------------------------------------------------------------------------------
+namespace HidDirect
+{
+	constexpr size_t INPUT_SIZE = 362;      // Global\HIDMaestroInput{i}
+	constexpr size_t OFF_SEQ = 0;           // u32, odd while being written
+	constexpr size_t OFF_SIZE = 4;          // u32, valid bytes in Data
+	constexpr size_t OFF_DATA = 8;          // 256 bytes, report without report ID
+	constexpr size_t OFF_GIP = 264;         // 14 bytes, Xbox companion only
+	constexpr size_t LEN_GIP = 14;
+	constexpr size_t OFF_EXT_SIZE = 278;    // u32, 0 = plain report
+	constexpr size_t ACK_SIZE = 688;        // Global\HIDMaestroInputAck{i}
+	constexpr size_t ACK_OFF_DELIVERED = 0; // u32, seq of the last delivered report
+	constexpr size_t ACK_OFF_CAPS = 4;      // u32, bit 0 = driver acknowledges delivery
+
+	struct Frame
+	{
+		uint8_t buttons = 0;
+		int32_t dx = 0, dy = 0, wheel = 0;
+		uint8_t kbd[8] = {};
+		bool isKeyboard = false;
+	};
+
+	struct Device
+	{
+		HANDLE secMap = nullptr, event = nullptr, ackMap = nullptr, ackEvent = nullptr;
+		uint8_t *view = nullptr;
+		uint8_t *ackView = nullptr;
+		uint32_t seq = 0;
+		bool ackSupported = false;
+		ULONGLONG lastWriteMs = 0;
+		std::mutex lock;
+		std::deque<Frame> queue;
+
+		bool open(int index)
+		{
+			wchar_t name[96];
+			swprintf(name, 96, L"Global\\HIDMaestroInput%d", index);
+			secMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
+			if (!secMap) return false;
+			view = (uint8_t *)MapViewOfFile(secMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, INPUT_SIZE);
+			if (!view) return false;
+			swprintf(name, 96, L"Global\\HIDMaestroInputEvent%d", index);
+			event = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, name);
+			if (!event) return false;
+
+			// The delivery acknowledgement is optional: without it reports are simply spaced 1 ms apart.
+			swprintf(name, 96, L"Global\\HIDMaestroInputAck%d", index);
+			ackMap = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+			if (ackMap)
+				ackView = (uint8_t *)MapViewOfFile(ackMap, FILE_MAP_READ, 0, 0, ACK_SIZE);
+			swprintf(name, 96, L"Global\\HIDMaestroInputAckEvent%d", index);
+			ackEvent = OpenEventW(SYNCHRONIZE, FALSE, name);
+			ackSupported = ackView && ackEvent && (readU32(ackView + ACK_OFF_CAPS) & 1) != 0;
+
+			// Continue from the sequence number already in the section.
+			uint32_t left = readU32(view + OFF_SEQ);
+			seq = (left & 1) ? nextEven(left) : left;
+			lastWriteMs = 0;
+			return true;
+		}
+
+		void close()
+		{
+			if (view) UnmapViewOfFile(view);
+			if (ackView) UnmapViewOfFile(ackView);
+			for (HANDLE h : { secMap, event, ackMap, ackEvent })
+				if (h) CloseHandle(h);
+			secMap = event = ackMap = ackEvent = nullptr;
+			view = ackView = nullptr;
+			queue.clear();
+		}
+
+		static uint32_t readU32(const uint8_t *p) { return *(volatile const uint32_t *)p; }
+		static uint32_t nextEven(uint32_t pending) { uint32_t n = pending + 1; return n == 0 ? 2 : n; }
+
+		// Has the driver taken the report written last?
+		bool canWrite()
+		{
+			if (ackSupported)
+				return int32_t(readU32(ackView + ACK_OFF_DELIVERED) - seq) >= 0;
+			return GetTickCount64() > lastWriteMs; // at most one report per millisecond
+		}
+
+		void publish(const uint8_t *data, uint32_t len)
+		{
+			uint32_t pending = seq + 1;
+			InterlockedExchange((volatile LONG *)(view + OFF_SEQ), (LONG)pending); // odd: write in progress
+			*(uint32_t *)(view + OFF_SIZE) = len;
+			memcpy(view + OFF_DATA, data, len);
+			memset(view + OFF_GIP, 0, LEN_GIP);
+			*(uint32_t *)(view + OFF_EXT_SIZE) = 0; // plain report, never an extended one
+			seq = nextEven(pending);
+			InterlockedExchange((volatile LONG *)(view + OFF_SEQ), (LONG)seq); // even: finished
+			SetEvent(event);
+			lastWriteMs = GetTickCount64();
+		}
+
+		// Write queued reports while the driver keeps taking them. Caller holds the lock.
+		void pump()
+		{
+			while (!queue.empty() && canWrite())
+			{
+				Frame &f = queue.front();
+				if (f.isKeyboard)
+				{
+					publish(f.kbd, 8);
+					queue.pop_front();
+				}
+				else
+				{
+					// X and Y are 16-bit in the report; send any excess in further reports.
+					int32_t cx = std::clamp(f.dx, -32767, 32767), cy = std::clamp(f.dy, -32767, 32767);
+					int32_t cw = std::clamp(f.wheel, -127, 127);
+					uint8_t r[7] = { uint8_t(f.buttons & 0x1F), uint8_t(cx & 0xFF), uint8_t((cx >> 8) & 0xFF),
+						uint8_t(cy & 0xFF), uint8_t((cy >> 8) & 0xFF), uint8_t(int8_t(cw)), 0 };
+					publish(r, 7);
+					f.dx -= cx;
+					f.dy -= cy;
+					f.wheel -= cw;
+					if (f.dx == 0 && f.dy == 0 && f.wheel == 0)
+						queue.pop_front();
+				}
+			}
+		}
+	};
+
+	static Device mouseDev, kbdDev;
+	static std::atomic<bool> enabled{ false }; // HID_DIRECT setting
+	static std::atomic<bool> ready{ false };   // devices opened, reports can be written
+	static std::atomic<bool> stopping{ false };
+	static std::thread initThread, writerThread;
+	static HANDLE wakeEvent = nullptr;
+	static uint8_t mouseButtons = 0;
+	static uint8_t kbdMods = 0;
+	static std::vector<uint8_t> kbdKeys;
+
+	static void kickWriter()
+	{
+		if (wakeEvent) SetEvent(wakeEvent);
+	}
+
+	// Retries the queued reports of a device that was still waiting for the driver.
+	static void writerLoop()
+	{
+		int idleTicks = 0;
+		while (!stopping)
+		{
+			WaitForSingleObject(wakeEvent, 100);
+			// If the helper was closed, its devices are gone and reports would go nowhere: go back to the normal path.
+			if (ready && ++idleTicks >= 10)
+			{
+				idleTicks = 0;
+				if (!hidHelperIsRunning())
+				{
+					ready = false;
+					std::cout << "HID_DIRECT: JsmHidHelper was closed. Using the normal path. "
+					             "Set HID_DIRECT = OFF then ON after starting the helper again.\n";
+				}
+			}
+			for (Device *d : { &mouseDev, &kbdDev })
+			{
+				for (;;)
+				{
+					bool more;
+					HANDLE wait = nullptr;
+					{
+						std::lock_guard<std::mutex> g(d->lock);
+						if (!ready) break;
+						d->pump();
+						more = !d->queue.empty();
+						wait = d->ackSupported ? d->ackEvent : nullptr;
+					}
+					if (!more || stopping) break;
+					if (wait) WaitForSingleObject(wait, 1); else Sleep(1);
+				}
+			}
+		}
+	}
+
+	static bool active() { return enabled && ready; }
+
+	static void pushMouse(uint8_t buttons, int dx, int dy, int wheel, bool buttonChange)
+	{
+		std::lock_guard<std::mutex> g(mouseDev.lock);
+		if (!buttonChange && !mouseDev.queue.empty() && !mouseDev.queue.back().isKeyboard &&
+		  mouseDev.queue.back().buttons == buttons)
+		{
+			Frame &b = mouseDev.queue.back(); // still waiting: merge into it
+			b.dx += dx;
+			b.dy += dy;
+			b.wheel += wheel;
+		}
+		else
+		{
+			Frame f;
+			f.buttons = buttons;
+			f.dx = dx;
+			f.dy = dy;
+			f.wheel = wheel;
+			mouseDev.queue.push_back(f);
+		}
+		mouseDev.pump();
+		if (!mouseDev.queue.empty()) kickWriter();
+	}
+
+	static void pushKeyboard()
+	{
+		Frame f;
+		f.isKeyboard = true;
+		f.kbd[0] = kbdMods;
+		for (size_t i = 0; i < kbdKeys.size() && i < 6; ++i)
+			f.kbd[2 + i] = kbdKeys[i];
+		std::lock_guard<std::mutex> g(kbdDev.lock);
+		kbdDev.queue.push_back(f);
+		kbdDev.pump();
+		if (!kbdDev.queue.empty()) kickWriter();
+	}
+
+	static std::mutex stateLock;
+
+	static void move(int dx, int dy)
+	{
+		std::lock_guard<std::mutex> g(stateLock);
+		pushMouse(mouseButtons, dx, dy, 0, false);
+	}
+
+	static void button(int index, bool down)
+	{
+		std::lock_guard<std::mutex> g(stateLock);
+		uint8_t bit = uint8_t(1u << index);
+		mouseButtons = down ? (mouseButtons | bit) : (mouseButtons & ~bit);
+		pushMouse(mouseButtons, 0, 0, 0, true);
+	}
+
+	static void wheel(int detents)
+	{
+		std::lock_guard<std::mutex> g(stateLock);
+		pushMouse(mouseButtons, 0, 0, detents, false);
+	}
+
+	static void key(uint8_t usage, bool down)
+	{
+		std::lock_guard<std::mutex> g(stateLock);
+		if (usage >= 0xE0 && usage <= 0xE7)
+		{
+			uint8_t bit = uint8_t(1u << (usage - 0xE0));
+			kbdMods = down ? (kbdMods | bit) : (kbdMods & ~bit);
+		}
+		else if (down)
+		{
+			if (std::find(kbdKeys.begin(), kbdKeys.end(), usage) == kbdKeys.end())
+				kbdKeys.push_back(usage);
+		}
+		else
+		{
+			kbdKeys.erase(std::remove(kbdKeys.begin(), kbdKeys.end(), usage), kbdKeys.end());
+		}
+		pushKeyboard();
+	}
+
+	// Ask the helper for the devices (it creates them on first request), then open their shared memory.
+	static void initWorker()
+	{
+		for (int attempt = 0; attempt < 120 && enabled && !stopping; ++attempt)
+		{
+			HANDLE pipe = CreateFileW(L"\\\\.\\pipe\\JSM_HID_Control", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+			  OPEN_EXISTING, 0, nullptr);
+			if (pipe == INVALID_HANDLE_VALUE)
+			{
+				Sleep(500); // helper not up yet
+				continue;
+			}
+			char request = 'D';
+			DWORD n = 0;
+			int32_t reply[3] = {};
+			bool got = WriteFile(pipe, &request, 1, &n, nullptr) && n == 1 &&
+			  ReadFile(pipe, reply, sizeof(reply), &n, nullptr) && n == sizeof(reply);
+			CloseHandle(pipe);
+			if (!got)
+			{
+				Sleep(500);
+				continue;
+			}
+			if (reply[0] != 0)
+			{
+				std::cout << "HID_DIRECT: the helper could not create the direct devices. Using the normal path.\n";
+				return;
+			}
+			bool ok = mouseDev.open(reply[1]) && kbdDev.open(reply[2]);
+			if (!ok)
+			{
+				std::cout << "HID_DIRECT: could not open the devices' shared memory (error " << GetLastError()
+				          << "). Using the normal path.\n";
+				mouseDev.close();
+				kbdDev.close();
+				return;
+			}
+			mouseButtons = 0;
+			kbdMods = 0;
+			kbdKeys.clear();
+			ready = true;
+			std::cout << "HID_DIRECT: ready. JSM now writes mouse and keyboard input directly.\n";
+			return;
+		}
+		if (enabled && !stopping)
+			std::cout << "HID_DIRECT: could not reach JsmHidHelper. Using the normal path.\n";
+	}
+
+	// Release everything that is held, stop writing, close the shared memory.
+	static void shutdownDevices()
+	{
+		if (ready)
+		{
+			{
+				std::lock_guard<std::mutex> g(stateLock);
+				mouseButtons = 0;
+				kbdMods = 0;
+				kbdKeys.clear();
+				pushMouse(0, 0, 0, 0, true);
+				pushKeyboard();
+			}
+			// give the last release reports a moment to go out
+			for (int i = 0; i < 50; ++i)
+			{
+				{
+					std::lock_guard<std::mutex> a(mouseDev.lock);
+					std::lock_guard<std::mutex> b(kbdDev.lock);
+					mouseDev.pump();
+					kbdDev.pump();
+					if (mouseDev.queue.empty() && kbdDev.queue.empty()) break;
+				}
+				Sleep(2);
+			}
+		}
+		ready = false;
+		stopping = true;
+		kickWriter();
+		if (writerThread.joinable()) writerThread.join();
+		std::lock_guard<std::mutex> a(mouseDev.lock);
+		std::lock_guard<std::mutex> b(kbdDev.lock);
+		mouseDev.close();
+		kbdDev.close();
+	}
+
+	static void setEnabled(bool on)
+	{
+		if (on == enabled) return;
+		if (on)
+		{
+			enabled = true;
+			stopping = false;
+			if (!wakeEvent) wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			writerThread = std::thread(writerLoop);
+			if (initThread.joinable()) initThread.join();
+			initThread = std::thread(initWorker);
+		}
+		else
+		{
+			enabled = false;
+			stopping = true;
+			if (initThread.joinable())
+			{
+				// The init thread may be waiting for the helper to answer: cancel that wait so we never hang.
+				CancelSynchronousIo((HANDLE)initThread.native_handle());
+				initThread.join();
+			}
+			shutdownDevices();
+		}
+	}
+}
+
+void HidDirectEnable(bool on)
+{
+	HidDirect::setEnabled(on);
+}
+
+void HidDirectShutdown()
+{
+	HidDirect::setEnabled(false);
 }
 
 // ---- starting and stopping the helper from JSM ----
@@ -239,6 +664,7 @@ HidHelperStart StartHidHelper()
 
 void StopHidHelper()
 {
+	HidDirectShutdown();
 	if (!hidHelperStartedByJsm)
 		return;
 	hidHelperStartedByJsm = false;
@@ -374,6 +800,11 @@ int pressKey(KeyCode vkKey, bool pressed)
 
 	if (uint8_t hid = HidHelper::vkToHid(vkKey.code))
 	{
+		if (HidDirect::active())
+		{
+			HidDirect::key(hid, pressed);
+			return 1;
+		}
 		if (HidHelper::send(HidHelper::MSG_KEY, hid, pressed))
 			return 1;
 	}
@@ -415,6 +846,12 @@ void moveMouse(float x, float y)
 	accumulatedY -= applicableY;
 	//COUT << setprecision(4) << accumulatedX << ' ' << accumulatedY << '\n';
 
+	if (HidDirect::active())
+	{
+		if (applicableX != 0 || applicableY != 0)
+			HidDirect::move(applicableX, applicableY);
+		return;
+	}
 	if (applicableX == 0 && applicableY == 0 && HidHelper::connected())
 		return;
 	if (HidHelper::send(HidHelper::MSG_MOVE, applicableX, applicableY))
