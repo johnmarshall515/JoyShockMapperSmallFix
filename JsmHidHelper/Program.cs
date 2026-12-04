@@ -67,6 +67,14 @@ static class Program
             Visible = true,
         };
 
+        // Trim memory while idle (no input for a minute). Never trims while JSM is actively sending input.
+        using var trimTimer = new System.Windows.Forms.Timer { Interval = 60000 };
+        trimTimer.Tick += (_, _) =>
+        {
+            if (Environment.TickCount64 - Worker.LastInputTick > 60000) TrimMemory();
+        };
+        trimTimer.Start();
+
         void SetStatus(string text) => ui.Post(_ =>
         {
             statusItem.Text = text;
@@ -119,6 +127,21 @@ static class Program
         return 0;
     }
 
+    // ---- memory trimming ----
+    [DllImport("kernel32.dll")]
+    private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr minimum, IntPtr maximum);
+
+    // Ask Windows to move this process's idle pages out of RAM. They come back on demand. Called only at startup,
+    // after a disconnect, and while no input has arrived for a minute, never while input is flowing.
+    internal static void TrimMemory()
+    {
+        try
+        {
+            SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+        }
+        catch { }
+    }
+
     // ---- power throttling opt-out (EcoQoS) ----
     [StructLayout(LayoutKind.Sequential)]
     private struct ProcessPowerThrottlingState
@@ -155,6 +178,9 @@ static class Program
     // ---- the pipe server / HIDMaestro worker ----
     private static class Worker
     {
+        // When the helper last received input over the pipe (used to trim memory only while it is idle).
+        public static long LastInputTick = Environment.TickCount64;
+
         public static void Run(CancellationToken ct, Action<string> setStatus, Action<string> setLatency, Action requestExit)
         {
             using var ctx = new HMContext();
@@ -180,6 +206,18 @@ static class Program
             security.AddAccessRule(new PipeAccessRule(me, PipeAccessRights.ReadWrite, AccessControlType.Allow));
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Allow));
+
+            // Direct mode: JSM may ask over a second pipe for devices it can write to itself.
+            using var direct = new DirectDevices(ctx);
+            using var controlCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var controlThread = new Thread(() =>
+            {
+                try { DirectControlServer.Run(direct, security, controlCts.Token); } catch { }
+            })
+            { Name = "JsmHidControl", IsBackground = true };
+            controlThread.Start();
+
+            TrimMemory(); // startup allocations are no longer needed
 
             var buf = new byte[4096];
             while (!ct.IsCancellationRequested)
@@ -212,6 +250,7 @@ static class Program
                         if (n == 0) break;
                         have += n;
                         reads++;
+                        LastInputTick = Environment.TickCount64;
 
                         int off = 0, moves = 0;
                         long dx = 0, dy = 0;
@@ -265,9 +304,12 @@ static class Program
 
                 if (quit) requestExit();
                 input.ReleaseAll(); // never leave a key or button stuck down
+                TrimMemory();
             }
 
             input.ReleaseAll();
+            controlCts.Cancel();
+            controlThread.Join(3000);
         }
     }
 }
