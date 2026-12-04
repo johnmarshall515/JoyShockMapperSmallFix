@@ -178,6 +178,9 @@ enum class HidHelperStart { Started, AlreadyRunning, NotFound, Failed };
 HidHelperStart StartHidHelper();
 // Asks the helper to close, but only if JSM was the one that started it.
 void StopHidHelper();
+// Direct mode: JSM writes mouse and keyboard reports itself (needs the helper to have created the devices).
+void HidDirectEnable(bool on);
+void HidDirectShutdown();
 #endif
 
 bool IsVisible();
