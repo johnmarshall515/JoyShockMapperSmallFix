@@ -23,4 +23,25 @@ To avoid the administrator (UAC) prompt each time, create a scheduled task once,
 prompt (adjust the path). JSM runs this task automatically if it exists, and the task never starts on its own:
   schtasks /create /tn "JsmHidHelper" /tr "\"C:\path\to\JsmHidHelper.exe\"" /sc once /st 00:00 /rl highest
 
+Direct mode (lower CPU)
+-----------------------
+By default JSM sends every mouse move and key press to this helper, which passes it to the virtual devices.
+Direct mode skips the helper for that: JSM writes the reports into the virtual devices itself, so the helper sits
+idle. Add this line to OnStartup.txt (after HID_HELPER = ON):
+  HID_DIRECT = ON
+JSM's console prints "HID_DIRECT: ready" when it is working. If anything fails it prints why and keeps using the
+normal path, so input never stops. HID_DIRECT = OFF returns to the normal path immediately.
+In direct mode the helper creates two extra, plain virtual devices ("JSM Virtual Mouse" and "JSM Virtual
+Keyboard") the first time JSM asks, and loosens the permissions on their shared memory so JSM can use it without
+administrator rights.
+
+Memory
+------
+The helper asks Windows to move its idle memory out of RAM at startup, after JSM disconnects, and whenever no
+input has arrived for a minute. Task Manager's memory figure drops, and the memory is paged back in on demand.
+
+Going back
+----------
+HID_DIRECT = OFF (or remove the line) is the normal way back and takes effect at once.
+
 Uninstall HIDMaestro completely with HIDMaestroUninstall.exe (in HIDMaestro's release ZIP).
