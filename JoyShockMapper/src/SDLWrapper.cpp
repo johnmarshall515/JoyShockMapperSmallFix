@@ -456,10 +456,14 @@ private:
 	}
 
 	uint64_t next_poll_time = 0;
+	uint64_t spin_margin_ns = 0; // how long before the deadline we wake up and busy-wait (TICK_ADAPTIVE_SPIN)
+	uint64_t max_late_ns = 0;    // worst recent oversleep, decays slowly
 
 	void InitPollingTimer()
 	{
 		next_poll_time = SDL_GetTicksNS();
+		spin_margin_ns = timer_res_ns;
+		max_late_ns = 0;
 	}
 
 	void PollingTimer(uint64_t interval_ms)
@@ -470,15 +474,38 @@ private:
 		uint64_t now = SDL_GetTicksNS();
 		if (now < next_poll_time)
 		{
-			// Sleep when delay is longer than timer resolution.
-			const uint64_t delay_thresh_ns = now + timer_res_ns;
+			// By default the sleep stops a full timer resolution before the deadline and the rest is spent
+			// busy-waiting. With TICK_ADAPTIVE_SPIN that margin shrinks to what this system's sleeps actually
+			// overshoot by, so far less time is spent spinning.
+			const bool adaptive = SettingsManager::getV<Switch>(SettingID::TICK_ADAPTIVE_SPIN)->value() == Switch::ON;
+			const uint64_t margin = adaptive ? spin_margin_ns : uint64_t(timer_res_ns);
+
+			// Sleep when delay is longer than the margin.
+			const uint64_t delay_thresh_ns = now + margin;
 			if (delay_thresh_ns < next_poll_time)
 			{
-				// Leave a gap equal to the timer resolution.
-				const uint64_t delay_ns = next_poll_time - delay_thresh_ns;
+				const uint64_t wake_time = next_poll_time - margin;
 				ReapplyMaxTimerRes();
-				SDL_DelayNS(delay_ns);
+				SDL_DelayNS(wake_time - now);
 				now = SDL_GetTicksNS();
+
+				if (adaptive)
+				{
+					const uint64_t late = now > wake_time ? now - wake_time : 0;
+					max_late_ns = late > max_late_ns ? late : max_late_ns - (max_late_ns >> 12);
+					if (now >= next_poll_time)
+					{
+						// Overslept past the deadline: back off quickly.
+						spin_margin_ns = std::min<uint64_t>(timer_res_ns, spin_margin_ns * 2 + 50000);
+					}
+					else
+					{
+						// 1.5x the worst recent oversleep plus 50 us, never below 100 us or above the old margin.
+						const uint64_t wanted = max_late_ns + (max_late_ns >> 1) + 50000;
+						const uint64_t lo = std::min<uint64_t>(100000, timer_res_ns);
+						spin_margin_ns = std::clamp<uint64_t>(wanted, lo, timer_res_ns);
+					}
+				}
 			}
 
 			// Busy-wait for the remaining time.
