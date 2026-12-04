@@ -3238,6 +3238,12 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	commandRegistry->add((new JSMAssignment<Switch>("HID_DIRECT", *hid_direct))
 	                       ->setHelp("Windows only. Needs JsmHidHelper (see HID_HELPER). When ON, JoyShockMapper writes mouse and keyboard input straight to the virtual devices instead of sending it through the helper, which uses far less CPU. If anything goes wrong it falls back to the normal path by itself. Set it OFF to go back. This setting is not reset by RESET_MAPPINGS."));
 
+	auto tick_adaptive_spin = new JSMVariable<Switch>(Switch::ON);
+	tick_adaptive_spin->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	SettingsManager::add(SettingID::TICK_ADAPTIVE_SPIN, tick_adaptive_spin);
+	commandRegistry->add((new JSMAssignment<Switch>("TICK_ADAPTIVE_SPIN", *tick_adaptive_spin))
+	                       ->setHelp("Windows only. JoyShockMapper keeps its polling ticks steady by sleeping most of each tick and then busy-waiting for the last part, which uses CPU. When ON (the default), the busy-wait part is made as short as your system's timer accuracy allows, measured while running, which lowers CPU use without delaying anything. Set OFF for the old fixed behavior. This setting is not reset by RESET_MAPPINGS."));
+
 	auto virtual_controller = new JSMVariable<ControllerScheme>(ControllerScheme::NONE);
 	virtual_controller->setFilter(&updateVirtualController);
 	virtual_controller->addOnChangeListener(&onVirtualControllerChange);
