@@ -10,10 +10,23 @@
 #define _USE_MATH_DEFINES
 #include <math.h> // M_PI
 #include <algorithm>
+#include <cstdlib>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <iostream>
 #include <cstring>
 #include <span>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
+#include <dirent.h>
+#include <libevdev/libevdev.h>
+#include <libevdev/libevdev-uinput.h>
+#endif
 
 typedef struct
 {
@@ -48,8 +61,10 @@ struct ControllerDevice
 	  , _vendorId(JS_VENDOR_UNKNOWN)
 	  , _productId(JS_PRODUCT_UNKNOWN)
 	{
-		_prevTouchState.t0Down = false;
-		_prevTouchState.t1Down = false;
+		_has_trackpads = false;
+		memset(_trackpads_state, 0, sizeof(_trackpads_state));
+		memset(_prev_trackpads_state, 0, sizeof(_prev_trackpads_state));
+
 		if (SDL_IsGamepad(id))
 		{
 			_sdlController = nullptr;
@@ -74,6 +89,64 @@ struct ControllerDevice
 					if (_has_accel)
 					{
 						SDL_SetGamepadSensorEnabled(_sdlController, SDL_SENSOR_ACCEL, true);
+					}
+
+					// Initialize touchpads/trackpads
+					int num_trackpads = SDL_GetNumGamepadTouchpads(_sdlController);
+					num_trackpads = clamp(num_trackpads, 0, 2);
+					if (num_trackpads > 0)
+					{
+						// Two configurations supported:
+						// 1. One touchpad, up to two fingers simultaneously.
+						// 2. Two trackpads, only one finger per trackpad.
+						const int max_fingers = (num_trackpads == 1 ? 2 : 1);
+						for (int i = 0; i < num_trackpads; i++)
+						{
+							int num_fingers = SDL_GetNumGamepadTouchpadFingers(_sdlController, i);
+							num_fingers = clamp(num_fingers, 0, max_fingers);
+							if (num_fingers > 0)
+							{
+								_has_trackpads = true;
+								_trackpads_state[i].enabled = true;
+								for (int j = 0; j < num_fingers; j++)
+								{
+									_trackpads_state[i].fingers[j].enabled = true;
+								}
+							}
+						}
+
+						if (_has_trackpads)
+						{
+							if (num_trackpads == 2)
+							{
+								// Left trackpad settings
+								trackpad_state_t *left_trackpad = &_trackpads_state[0];
+								left_trackpad->grid_start = FIRST_LTP_BUTTON;
+								left_trackpad->grid_end = LAST_LTP_BUTTON;
+								left_trackpad->mode = SettingID::LTP_MODE;
+								left_trackpad->grid_size = SettingID::LTP_GRID_SIZE;
+								left_trackpad->mouse_sens = SettingID::LTP_SENS;
+
+								// Right trackpad settings
+								trackpad_state_t *right_trackpad = &_trackpads_state[1];
+								right_trackpad->grid_start = FIRST_RTP_BUTTON;
+								right_trackpad->grid_end = LAST_RTP_BUTTON;
+								right_trackpad->mode = SettingID::RTP_MODE;
+								right_trackpad->grid_size = SettingID::RTP_GRID_SIZE;
+								right_trackpad->mouse_sens = SettingID::RTP_SENS;
+							}
+							else // num_trackpads == 1
+							{
+								// Touchpad settings
+								trackpad_state_t *touchpad = &_trackpads_state[0];
+								touchpad->grid_start = FIRST_TOUCH_BUTTON;
+								touchpad->grid_end = LAST_TOUCH_BUTTON;
+								touchpad->mode = SettingID::TOUCHPAD_MODE;
+								touchpad->grid_size = SettingID::GRID_SIZE;
+								touchpad->mouse_sens = SettingID::TOUCHPAD_SENS;
+							}
+							memcpy(_prev_trackpads_state, _trackpads_state, sizeof(_prev_trackpads_state));
+						}
 					}
 
 					_vendorId = SDL_GetGamepadVendor(_sdlController);
@@ -155,6 +228,29 @@ struct ControllerDevice
 						if (_productId == JS_PRODUCT_NINTENDO_SWITCH2_PRO)
 						{
 							_ctrlr_type = JS_TYPE_SWITCH2_PRO_CONTROLLER;
+						}
+						break;
+					case JS_VENDOR_VALVE:
+						switch (_productId)
+						{
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_CHELL:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_D0G_WIRED:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_D0G_BT:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_D0G_BT2:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_WIRELESS:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_V2_HEADCRAB_WIRED:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_V2_HEADCRAB_BT:
+							_ctrlr_type = JS_TYPE_STEAM_CONTROLLER;
+							break;
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_NEPTUNE:
+							_ctrlr_type = JS_TYPE_STEAM_DECK;
+							break;
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_TRITON:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_TRITON_BLE:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_TRITON_PROTEUS:
+						case JS_PRODUCT_VALVE_STEAM_CONTROLLER_TRITON_NEREID:
+							_ctrlr_type = JS_TYPE_STEAM_CONTROLLER_TRITON;
+							break;
 						}
 						break;
 					}
@@ -365,12 +461,47 @@ public:
 	bool _rumbleSentNonZero = false;
 	Uint64 _lastEffectSendTick = 0;
 	SDL_Gamepad *_sdlController = nullptr;
-	TOUCH_STATE _prevTouchState;
+	bool _has_trackpads;
+	trackpad_state_t _trackpads_state[2];
+	trackpad_state_t _prev_trackpads_state[2];
 };
 
 struct SdlInstance : public JslWrapper
 {
 private:
+	// Optional diagnostics: set the environment variable JSM_POLL_STATS before starting JSM and it prints, every
+	// 10 seconds, where the polling thread spends its time.
+	bool stats_on = false;
+	uint64_t stat_sleep_ns = 0, stat_spin_ns = 0, stat_update_ns = 0, stat_callback_ns = 0, stat_ticks = 0;
+	uint64_t stat_late_sum_ns = 0, stat_late_max_ns = 0, stat_late_count = 0;
+	uint64_t stat_window_start = 0;
+
+	void ReportPollStatsIfDue()
+	{
+		const uint64_t now = SDL_GetTicksNS();
+		if (stat_window_start == 0)
+		{
+			stat_window_start = now;
+			return;
+		}
+		if (now - stat_window_start < 10000000000ULL)
+			return;
+		const double wall = double(now - stat_window_start);
+		auto pct = [wall](uint64_t ns) { return 100.0 * double(ns) / wall; };
+		const double busy = pct(stat_spin_ns + stat_update_ns + stat_callback_ns);
+		std::cout << "[poll stats, 10 s] ticks/s " << int(double(stat_ticks) * 1e9 / wall + 0.5)
+		          << " | share of time: sleeping " << int(pct(stat_sleep_ns) + 0.5) << "%, busy-waiting "
+		          << int(pct(stat_spin_ns) + 0.5) << "%, SDL_UpdateGamepads " << int(pct(stat_update_ns) + 0.5)
+		          << "%, callbacks " << int(pct(stat_callback_ns) + 0.5) << "%"
+		          << " | polling thread busy ~" << int(busy + 0.5) << "% of one core"
+		          << " | sleep overshoot avg "
+		          << (stat_late_count ? stat_late_sum_ns / stat_late_count / 1000 : 0) << " us, max "
+		          << stat_late_max_ns / 1000 << " us\n";
+		stat_sleep_ns = stat_spin_ns = stat_update_ns = stat_callback_ns = stat_ticks = 0;
+		stat_late_sum_ns = stat_late_max_ns = stat_late_count = 0;
+		stat_window_start = now;
+	}
+
 #ifdef _WIN32
 	// Make Windows 11 honor timer resolution when window is minimized or
 	// another application is fullscreen. EcoQoS is also disabled.
@@ -445,6 +576,24 @@ private:
 		}
 	}
 
+	// While no controller is connected, give back the raised timer resolution (both SDL's and JSM's own), so an idle
+	// JSM does not keep the whole system's clock interrupts at 0.5 ms.
+	void ReleaseHighTimerResolution()
+	{
+		SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "0", SDL_HINT_OVERRIDE);
+		if (ZwSetTimerResolution != nullptr)
+		{
+			ULONG cur_res = 0;
+			ZwSetTimerResolution(win_timer_res, FALSE, &cur_res);
+		}
+	}
+
+	void RestoreHighTimerResolution()
+	{
+		SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "1", SDL_HINT_OVERRIDE);
+		ReapplyMaxTimerRes();
+	}
+
 	// Call before using a waitable timer to ensure resolution is still correct.
 	void ReapplyMaxTimerRes()
 	{
@@ -456,72 +605,66 @@ private:
 	}
 
 	uint64_t next_poll_time = 0;
-	uint64_t spin_margin_ns = 0; // how long before the deadline we wake up and busy-wait (TICK_ADAPTIVE_SPIN)
-	uint64_t max_late_ns = 0;    // worst recent oversleep, decays slowly
 
 	void InitPollingTimer()
 	{
 		next_poll_time = SDL_GetTicksNS();
-		spin_margin_ns = timer_res_ns;
-		max_late_ns = 0;
 	}
 
-	void PollingTimer(uint64_t interval_ms)
+	// Waits until the next tick. Ticks are scheduled against absolute deadlines, so the average rate stays exact even
+	// though individual sleeps overshoot a little. TICK_SPIN_TIME is how long before each deadline the thread wakes
+	// up and busy-waits to land on it more exactly: 0 (default) never busy-waits, which keeps CPU use lowest.
+	void PollingTimer(double interval_ms)
 	{
-		const uint64_t interval_ns = interval_ms * 1000000ULL;
+		const uint64_t interval_ns = uint64_t(interval_ms * 1000000.0);
 		next_poll_time += interval_ns;
 
 		uint64_t now = SDL_GetTicksNS();
 		if (now < next_poll_time)
 		{
-			// By default the sleep stops a full timer resolution before the deadline and the rest is spent
-			// busy-waiting. With TICK_ADAPTIVE_SPIN that margin shrinks to what this system's sleeps actually
-			// overshoot by, so far less time is spent spinning.
-			const bool adaptive = SettingsManager::getV<Switch>(SettingID::TICK_ADAPTIVE_SPIN)->value() == Switch::ON;
-			const uint64_t margin = adaptive ? spin_margin_ns : uint64_t(timer_res_ns);
+			const float spin_us = SettingsManager::get<float>(SettingID::TICK_SPIN_TIME)->value();
+			const uint64_t margin = spin_us > 0.f ? uint64_t(spin_us * 1000.f) : 0;
 
-			// Sleep when delay is longer than the margin.
-			const uint64_t delay_thresh_ns = now + margin;
-			if (delay_thresh_ns < next_poll_time)
+			// Sleep until the deadline, minus the busy-wait margin.
+			if (now + margin < next_poll_time)
 			{
 				const uint64_t wake_time = next_poll_time - margin;
 				ReapplyMaxTimerRes();
 				SDL_DelayNS(wake_time - now);
-				now = SDL_GetTicksNS();
-
-				if (adaptive)
+				const uint64_t after = SDL_GetTicksNS();
+				if (stats_on)
 				{
-					const uint64_t late = now > wake_time ? now - wake_time : 0;
-					max_late_ns = late > max_late_ns ? late : max_late_ns - (max_late_ns >> 12);
-					if (now >= next_poll_time)
-					{
-						// Overslept past the deadline: back off quickly.
-						spin_margin_ns = std::min<uint64_t>(timer_res_ns, spin_margin_ns * 2 + 50000);
-					}
-					else
-					{
-						// 1.5x the worst recent oversleep plus 50 us, never below 100 us or above the old margin.
-						const uint64_t wanted = max_late_ns + (max_late_ns >> 1) + 50000;
-						const uint64_t lo = std::min<uint64_t>(100000, timer_res_ns);
-						spin_margin_ns = std::clamp<uint64_t>(wanted, lo, timer_res_ns);
-					}
+					stat_sleep_ns += after - now;
+					const uint64_t late = after > wake_time ? after - wake_time : 0;
+					stat_late_sum_ns += late;
+					stat_late_max_ns = std::max(stat_late_max_ns, late);
+					++stat_late_count;
 				}
+				now = after;
 			}
 
-			// Busy-wait for the remaining time.
-			while (now < next_poll_time)
+			// Busy-wait for whatever is left (nothing, unless TICK_SPIN_TIME is set or the sleep woke early).
+			if (now < next_poll_time)
 			{
-				SDL_CPUPauseInstruction();
-				now = SDL_GetTicksNS();
+				const uint64_t spin_start = now;
+				while (now < next_poll_time)
+				{
+					SDL_CPUPauseInstruction();
+					now = SDL_GetTicksNS();
+				}
+				if (stats_on) stat_spin_ns += now - spin_start;
 			}
 		}
 		else
 		{
-			// Fell behind.
+			// Fell behind: do not try to catch up.
 			next_poll_time = now;
 		}
 	}
 #else
+	void ReleaseHighTimerResolution() {}
+	void RestoreHighTimerResolution() {}
+
 	void DisableProcessPowerThrottling()
 	{
 	}
@@ -542,9 +685,9 @@ private:
 	{
 	}
 
-	void PollingTimer(uint64_t interval_ms)
+	void PollingTimer(double interval_ms)
 	{
-		SDL_DelayNS(interval_ms * 1000000ULL);
+		SDL_DelayNS(uint64_t(interval_ms * 1000000.0));
 	}
 #endif // _WIN32
 
@@ -578,14 +721,42 @@ public:
 	{
 		RaiseThreadPriority();
 		InitPollingTimer();
+		stats_on = SDL_getenv("JSM_POLL_STATS") != nullptr;
+		bool highResActive = true;
 
 		while (keep_polling)
 		{
+			// Nothing connected means nothing to poll. Sleep until a controller is added, and give back the raised
+			// timer resolution, so JSM costs next to nothing when it is running without a controller.
+			{
+				unique_lock<mutex> lk(controller_lock);
+				if (_controllerMap.empty())
+				{
+					if (highResActive)
+					{
+						ReleaseHighTimerResolution();
+						highResActive = false;
+					}
+					deviceAdded.wait_for(lk, std::chrono::milliseconds(250),
+					  [this] { return !_controllerMap.empty() || !keep_polling; });
+					continue;
+				}
+			}
+			if (!highResActive)
+			{
+				RestoreHighTimerResolution();
+				InitPollingTimer();
+				highResActive = true;
+			}
+
 			auto tick_time = SettingsManager::get<float>(SettingID::TICK_TIME)->value();
-			PollingTimer(uint64_t(tick_time));
+			PollingTimer(double(tick_time));
 
 			lock_guard guard(controller_lock);
+			const uint64_t update_start = stats_on ? SDL_GetTicksNS() : 0;
 			SDL_UpdateGamepads();
+			const uint64_t callbacks_start = stats_on ? SDL_GetTicksNS() : 0;
+			if (stats_on) stat_update_ns += callbacks_start - update_start;
 			for (auto iter = _controllerMap.begin(); iter != _controllerMap.end(); ++iter)
 			{
 				if (g_callback)
@@ -596,11 +767,11 @@ public:
 					memset(&dummy2, 0, sizeof(dummy2));
 					g_callback(iter->first, dummy1, dummy1, dummy2, dummy2, tick_time);
 				}
-				if (g_touch_callback)
+				if (g_trackpad_callback && iter->second->_has_trackpads)
 				{
-					TOUCH_STATE touch = GetTouchState(iter->first, false);
-					g_touch_callback(iter->first, touch, iter->second->_prevTouchState, tick_time);
-					iter->second->_prevTouchState = touch;
+					GetTrackpadState(iter->first, iter->second->_trackpads_state);
+					g_trackpad_callback(iter->first, iter->second->_trackpads_state, iter->second->_prev_trackpads_state, tick_time);
+					memcpy(iter->second->_prev_trackpads_state, iter->second->_trackpads_state, sizeof(iter->second->_prev_trackpads_state));
 				}
 				// Perform rumble. SDL needs a refresh every tick while rumbling, but when idle we must NOT keep
 				// calling it: with 0/0 the SDL3 PS5 driver sends an output report every call (toggling audio
@@ -616,6 +787,12 @@ public:
 					dev->RefreshEffectIfNeeded();
 				}
 			}
+			if (stats_on)
+			{
+				stat_callback_ns += SDL_GetTicksNS() - callbacks_start;
+				++stat_ticks;
+				ReportPollStatsIfDue();
+			}
 		}
 
 		return 1;
@@ -624,9 +801,10 @@ public:
 	SDL_JoystickID * _joysticksArray = nullptr;
 	map<int, ControllerDevice *> _controllerMap;
 	void (*g_callback)(int, JOY_SHOCK_STATE, JOY_SHOCK_STATE, IMU_STATE, IMU_STATE, float) = nullptr;
-	void (*g_touch_callback)(int, TOUCH_STATE, TOUCH_STATE, float) = nullptr;
+	void (*g_trackpad_callback)(int, const trackpad_state_t *, const trackpad_state_t *, float) = nullptr;
 	atomic_bool keep_polling = false;
 	mutex controller_lock;
+	condition_variable deviceAdded; // signalled when a controller is added or polling must stop
 
 	int ConnectDevices() override
 	{
@@ -649,7 +827,26 @@ public:
 		SDL_free(_joysticksArray);
 		int count = 0;
 		_joysticksArray = SDL_GetJoysticks(&count);
-		return count;
+
+		// Filter out JSM's own virtual controllers to prevent reconnection loops
+		// We filter by VID/PID because the kernel overrides our device name
+		int realCount = 0;
+		for (int i = 0; i < count; i++)
+		{
+			uint16_t vid = SDL_GetJoystickVendorForID(_joysticksArray[i]);
+			uint16_t pid = SDL_GetJoystickProductForID(_joysticksArray[i]);
+
+			// Skip JSM Virtual Controllers (VID 0x1209 = pid.codes for open source)
+			// PID 0x4a53 = "JS" (JSM Xbox), PID 0x4a54 = "JT" (JSM DS4)
+			bool isVirtualController = (vid == 0x1209 && (pid == 0x4a53 || pid == 0x4a54));
+
+			if (!isVirtualController)
+			{
+				realCount++;
+			}
+		}
+
+		return realCount;
 	}
 
 	int GetDeviceCount() override
@@ -670,13 +867,29 @@ public:
 			delete iter->second;
 			iter = _controllerMap.erase(iter);
 		}
-		for (int i = 0; i < size; i++)
+
+		int deviceIndex = 0;
+		for (int i = 0; i < size && deviceIndex < size; i++)
 		{
+			// Skip JSM's own virtual controllers by VID/PID
+			uint16_t vid = SDL_GetJoystickVendorForID(_joysticksArray[i]);
+			uint16_t pid = SDL_GetJoystickProductForID(_joysticksArray[i]);
+
+			// Skip JSM Virtual Controllers (VID 0x1209 = pid.codes for open source)
+			// PID 0x4a53 = "JS" (JSM Xbox), PID 0x4a54 = "JT" (JSM DS4)
+			bool isVirtualController = (vid == 0x1209 && (pid == 0x4a53 || pid == 0x4a54));
+
+			if (isVirtualController)
+			{
+				continue;
+			}
+
 			ControllerDevice *device = new ControllerDevice(_joysticksArray[i]);
 			if (device->isValid())
 			{
-				deviceHandleArray[i] = i + 1;
-				_controllerMap[deviceHandleArray[i]] = device;
+				deviceHandleArray[deviceIndex] = deviceIndex + 1;
+				_controllerMap[deviceHandleArray[deviceIndex]] = device;
+				deviceIndex++;
 			}
 			else
 			{
@@ -684,6 +897,14 @@ public:
 				delete device;
 			}
 		}
+
+		// Fill remaining slots with -1
+		for (int i = deviceIndex; i < size; i++)
+		{
+			deviceHandleArray[i] = -1;
+		}
+
+		deviceAdded.notify_all();
 		return int(_controllerMap.size());
 	}
 
@@ -691,8 +912,9 @@ public:
 	{
 		lock_guard guard(controller_lock);
 		keep_polling = false;
+		deviceAdded.notify_all();
 		g_callback = nullptr;
-		g_touch_callback = nullptr;
+		g_trackpad_callback = nullptr;
 		auto iter = _controllerMap.begin();
 		while (iter != _controllerMap.end())
 		{
@@ -741,22 +963,29 @@ public:
 
 	TOUCH_STATE GetTouchState(int deviceId, bool previous) override
 	{
+		// Only used by JSL.
 		TOUCH_STATE state;
-		memset(&state, 0, sizeof(TOUCH_STATE));
-
-		if (_controllerMap[deviceId] == nullptr ||
-			_controllerMap[deviceId]->_sdlController == nullptr ||
-			SDL_GetNumGamepadTouchpads(_controllerMap[deviceId]->_sdlController) <= 0)
-		{
-			return state;
-		}
-
-		if (!SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 0, 0, &state.t0Down, &state.t0X, &state.t0Y, nullptr) || 
-			!SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 0, 1, &state.t1Down, &state.t1X, &state.t1Y, nullptr))
-		{
-			CERR << "Cannot get finger state: " << SDL_GetError() << '\n';
-		}
+		memset(&state, 0, sizeof(state));
 		return state;
+	}
+
+	void GetTrackpadState(int deviceId, trackpad_state_t *trackpads_state) override
+	{
+		for (int i = 0; i < 2; i++)
+		{
+			trackpad_state_t *trackpad = &trackpads_state[i];
+			if (trackpad->enabled)
+			{
+				for (int j = 0; j < 2; j++)
+				{
+					finger_state_t *finger = &trackpad->fingers[j];
+					if (finger->enabled)
+					{
+						SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, i, j, &finger->down, &finger->x, &finger->y, nullptr);
+					}
+				}
+			}
+		}
 	}
 
 	bool GetTouchpadDimension(int deviceId, int &sizeX, int &sizeY) override
@@ -768,10 +997,37 @@ public:
 			switch (_controllerMap[deviceId]->_ctrlr_type)
 			{
 			case JS_TYPE_DS4:
-			case JS_TYPE_DS:
 				// Matching SDL resolution
 				sizeX = 1920;
 				sizeY = 920;
+				break;
+			case JS_TYPE_DS:
+				// Matching SDL resolution
+				sizeX = 1920;
+				sizeY = 1070;
+				break;
+			case JS_TYPE_STEAM_CONTROLLER:
+				// Steam Controller (2015) has dual 40 mm trackpads, but the
+				// actual sensor diameter is 38 mm (see GlidePoint TM040040):
+				// https://www.cirque.com/glidepoint-circle-trackpads
+				// Scale the input to match a typical mouse:
+				// 800 counts/inch * 1 inch / 25.4 mm * 38 mm = 1196.9 counts
+				sizeX = 1197;
+				sizeY = 1197;
+				break;
+			case JS_TYPE_STEAM_DECK:
+				// Steam Deck has dual 32.5 mm trackpads.
+				// Scale the input to match a typical mouse:
+				// 800 counts/inch * 1 inch / 25.4 mm * 32.5 mm = 1023.6 counts
+				sizeX = 1024;
+				sizeY = 1024;
+				break;
+			case JS_TYPE_STEAM_CONTROLLER_TRITON:
+				// Steam Controller has dual 34.5 mm trackpads.
+				// Scale the input to match a typical mouse:
+				// 800 counts/inch * 1 inch / 25.4 mm * 34.5 mm = 1086.6 counts
+				sizeX = 1087;
+				sizeY = 1087;
 				break;
 			default:
 				sizeX = 0;
@@ -843,13 +1099,13 @@ public:
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_SR : 0;
 			break;
 		case JS_TYPE_HORI_STEAM:
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) ? 1ULL << JSOFFSET_SR : 0;  // R4 back button
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) ? 1ULL << JSOFFSET_SL : 0;   // L4 back button
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0; // M2 button below right stick
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;  // M1 button below left stick
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC2) ? 1ULL << JSOFFSET_MISC1 : 0;       // QAM button ("..." button)
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC3) ? 1ULL << JSOFFSET_LTOUCH : 0;      // Left stick capacitive touch
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC4) ? 1ULL << JSOFFSET_RTOUCH : 0;      // Right stick capacitive touch
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC1) ? 1ULL << JSOFFSET_MISC1 : 0;            // QAM button ("..." button)
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) ? 1ULL << JSOFFSET_SR : 0;       // R4 back button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) ? 1ULL << JSOFFSET_SL : 0;        // L4 back button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0;      // M2 button below right stick
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;       // M1 button below left stick
+			buttons |= SDL_GetGamepadCapSense(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_CAPSENSE_LEFT_STICK) ? 1ULL << JSOFFSET_LTOUCH : 0;  // Left stick capacitive touch
+			buttons |= SDL_GetGamepadCapSense(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_CAPSENSE_RIGHT_STICK) ? 1ULL << JSOFFSET_RTOUCH : 0; // Right stick capacitive touch
 			break;
 		case JS_TYPE_G7_PRO_8K:
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC1) ? 1ULL << JSOFFSET_CAPTURE : 0;     // Share button
@@ -881,8 +1137,8 @@ public:
 		case JS_TYPE_FLYDIGI_APEX5:
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) ? 1ULL << JSOFFSET_SR : 0;  // M1 back button (top right)
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) ? 1ULL << JSOFFSET_SL : 0;   // M2 back button (top left)
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0; // M3 back button (bottom left)
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;  // M4 back button (bottom right)
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0; // M3 back button (bottom right)
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;  // M4 back button (bottom left)
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC2) ? 1ULL << JSOFFSET_LMINI : 0;       // LM mini shoulder button
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC3) ? 1ULL << JSOFFSET_RMINI : 0;       // RM mini shoulder button
 			break;
@@ -895,10 +1151,42 @@ public:
 		case JS_TYPE_FLYDIGI_VADER3_PRO:
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) ? 1ULL << JSOFFSET_SR : 0;  // M1 back button (top right)
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) ? 1ULL << JSOFFSET_SL : 0;   // M2 back button (top left)
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0; // M3 back button (bottom left)
-			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;  // M4 back button (bottom right)
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0; // M3 back button (bottom right)
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;  // M4 back button (bottom left)
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC2) ? 1ULL << JSOFFSET_MISC1 : 0;       // C face button
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC3) ? 1ULL << JSOFFSET_MISC2 : 0;       // Z face button
+			break;
+		case JS_TYPE_STEAM_CONTROLLER:
+			// Only the back grip buttons are exposed by SDL3.
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) ? 1ULL << JSOFFSET_SR : 0;   // Right back grip button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) ? 1ULL << JSOFFSET_SL : 0;    // Left back grip button
+			// SDL3 doesn't expose trackpad clicks, so find them indirectly.
+			{
+				float pressure = 0.0f;
+				if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 0, 0, nullptr, nullptr, nullptr, &pressure) && pressure > 0.9f)
+				{
+					buttons |= 1ULL << JSOFFSET_LTP_CAPTURE; // Left trackpad click
+				}
+				if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 1, 0, nullptr, nullptr, nullptr, &pressure) && pressure > 0.9f)
+				{
+					buttons |= 1ULL << JSOFFSET_RTP_CAPTURE; // Right trackpad click
+				}
+			}
+			break;
+		case JS_TYPE_STEAM_CONTROLLER_TRITON:
+			buttons |= SDL_GetGamepadCapSense(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_CAPSENSE_LEFT_GRIP) ? 1ULL << JSOFFSET_LGRIP : 0;    // Left grip sense
+			buttons |= SDL_GetGamepadCapSense(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_CAPSENSE_RIGHT_GRIP) ? 1ULL << JSOFFSET_RGRIP : 0;   // Right grip sense
+			// Fall through.
+		case JS_TYPE_STEAM_DECK:
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC1) ? 1ULL << JSOFFSET_MISC1 : 0;              // QAM button ("..." button)
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1) ? 1ULL << JSOFFSET_SR : 0;         // R4 back button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1) ? 1ULL << JSOFFSET_SL : 0;          // L4 back button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2) ? 1ULL << JSOFFSET_FNR : 0;        // R5 back button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2) ? 1ULL << JSOFFSET_FNL : 0;         // L5 back button
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_TOUCHPAD) ? 1ULL << JSOFFSET_LTP_CAPTURE : 0;     // Left trackpad click
+			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC2) ? 1ULL << JSOFFSET_RTP_CAPTURE : 0;        // Right trackpad click
+			buttons |= SDL_GetGamepadCapSense(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_CAPSENSE_LEFT_STICK) ? 1ULL << JSOFFSET_LTOUCH : 0;    // Left stick capacitive touch
+			buttons |= SDL_GetGamepadCapSense(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_CAPSENSE_RIGHT_STICK) ? 1ULL << JSOFFSET_RTOUCH : 0;   // Right stick capacitive touch
 			break;
 		default:
 			buttons |= SDL_GetGamepadButton(_controllerMap[deviceId]->_sdlController, SDL_GAMEPAD_BUTTON_MISC1) ? 1ULL << JSOFFSET_MISC1 : 0;
@@ -996,30 +1284,34 @@ public:
 		return int();
 	}
 
-	bool GetTouchDown(int deviceId, bool secondTouch)
+	bool GetTouchDown(int deviceId, int touchpad, int finger) override
 	{
-		bool touchState = 0;
-		return SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 0, secondTouch ? 1 : 0, &touchState, nullptr, nullptr, nullptr) ? touchState : false;
+		bool touchState = false;
+		if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, touchpad, finger, &touchState, nullptr, nullptr, nullptr))
+		{
+			return touchState;
+		}
+		return false;
 	}
 
-	float GetTouchX(int deviceId, bool secondTouch = false) override
+	float GetTouchX(int deviceId, int touchpad, int finger) override
 	{
-		float x = 0;
-		if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 0, secondTouch ? 1 : 0, nullptr, nullptr, &x, nullptr))
+		float x = 0.0f;
+		if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, touchpad, finger, nullptr, nullptr, &x, nullptr))
 		{
 			return x;
 		}
-		return x;
+		return 0.0f;
 	}
 
-	float GetTouchY(int deviceId, bool secondTouch = false) override
+	float GetTouchY(int deviceId, int touchpad, int finger) override
 	{
-		float y = 0;
-		if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, 0, secondTouch ? 1 : 0, nullptr, nullptr, &y, nullptr))
+		float y = 0.0f;
+		if (SDL_GetGamepadTouchpadFinger(_controllerMap[deviceId]->_sdlController, touchpad, finger, nullptr, nullptr, &y, nullptr))
 		{
 			return y;
 		}
-		return y;
+		return 0.0f;
 	}
 
 	float GetStickStep(int deviceId) override
@@ -1075,8 +1367,13 @@ public:
 
 	void SetTouchCallback(void (*callback)(int, TOUCH_STATE, TOUCH_STATE, float)) override
 	{
+		// Only used by JSL.
+	}
+
+	void SetTrackpadCallback(void (*callback)(int, const trackpad_state_t *, const trackpad_state_t *, float)) override
+	{
 		lock_guard guard(controller_lock);
-		g_touch_callback = callback;
+		g_trackpad_callback = callback;
 	}
 
 	int GetControllerType(int deviceId) override
@@ -1108,7 +1405,8 @@ public:
 	{
 		auto prop = SDL_GetGamepadProperties(_controllerMap[deviceId]->_sdlController);
 		
-		if (SDL_GetStringProperty(prop, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, nullptr) != nullptr)
+		if (SDL_GetBooleanProperty(prop, SDL_PROP_GAMEPAD_CAP_RGB_LED_BOOLEAN, false) ||
+		    SDL_GetBooleanProperty(prop, SDL_PROP_GAMEPAD_CAP_MONO_LED_BOOLEAN, false))
 		{
 			union
 			{
