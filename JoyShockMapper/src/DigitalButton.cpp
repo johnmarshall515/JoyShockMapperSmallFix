@@ -6,7 +6,7 @@
 
 void DigitalButton::Context::updateChordStack(bool isPressed, ButtonID id)
 {
-	if (id < ButtonID::SIZE || id >= ButtonID::T1) // Can't chord touch stick _buttons
+	if (id < ButtonID::SIZE || id >= FIRST_TOUCH_BUTTON) // Can't chord touch stick _buttons
 	{
 		if (isPressed)
 		{
@@ -1070,7 +1070,6 @@ DigitalButton::Context::Context(Gamepad::Callback virtualControllerCallback, sha
   : rightMainMotion(mainMotion)
 {
 	chordStack.push_front(ButtonID::NONE); // Always hold mapping none at the end to _handle modeshifts and chords
-#ifdef _WIN32
 	auto virtual_controller = SettingsManager::getV<ControllerScheme>(SettingID::VIRTUAL_CONTROLLER);
 	if (virtual_controller->value() != ControllerScheme::NONE)
 	{
@@ -1085,5 +1084,4 @@ DigitalButton::Context::Context(Gamepad::Callback virtualControllerCallback, sha
 			CERR << error << '\n';
 		}
 	}
-#endif
 }
