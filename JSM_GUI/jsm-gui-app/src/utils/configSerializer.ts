@@ -128,6 +128,8 @@ const normalizeLine = (line: string) => {
 const isDirectiveKey = (key: string) => {
   const upper = key.toUpperCase()
   if (upper === 'RESET_MAPPINGS') return true
+  // VIRTUAL_CONTROLLER must be set before any virtual button (X_A, X_B, ...) is mapped, so it belongs at the top.
+  if (upper === 'VIRTUAL_CONTROLLER') return true
   if (upper === 'TELEMETRY' || upper === 'TELEMETRY_ENABLE' || upper === 'TELEMETRY_ENABLED') return true
   if (upper.startsWith('TELEMETRY_')) return true
   return false
