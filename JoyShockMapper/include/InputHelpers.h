@@ -24,12 +24,9 @@ struct Command {
 #endif
 // Setup the input pipe for console input 
 #ifndef _WIN32
-extern int input_pipe_fd[2];
-
-extern std::queue<Command> commandQueue;
-extern std::mutex commandQueueMutex;
-extern std::condition_variable commandQueueCV;
-
+extern std::queue<Command>& commandQueue;
+extern std::mutex& commandQueueMutex;
+extern std::condition_variable& commandQueueCV;
 #endif
 
 
@@ -61,13 +58,16 @@ BOOL WINAPI ConsoleCtrlHandler(DWORD dwCtrlType);
 
 // just setting up the console with standard stuff
 void initConsole();
-void initConsole(std::function<void()>);
 #ifndef _WIN32
 void initFifoCommandListener();
 #endif
 tuple<string, string> GetActiveWindowName();
 
 vector<string> ListDirectory(string directory);
+
+#ifndef _WIN32
+void InitializeX11ErrorHandler();
+#endif
 
 string GetCWD();
 
@@ -172,15 +172,12 @@ void ShowConsole();
 void ReleaseConsole();
 
 #ifdef _WIN32
-// Optional helper program (JsmHidHelper.exe) that provides a virtual keyboard and mouse.
+// Virtual keyboard and mouse (HID_HELPER). See src/win32/VirtualHid.cpp.
 enum class HidHelperStart { Started, AlreadyRunning, NotFound, Failed };
-// Starts the helper if it is not already running. Remembers whether JSM started it.
+// Starts JsmHidHelper if it is not already running and connects to its virtual devices.
 HidHelperStart StartHidHelper();
-// Asks the helper to close, but only if JSM was the one that started it.
+// Disconnects, and closes the helper if JSM was the one that started it.
 void StopHidHelper();
-// Direct mode: JSM writes mouse and keyboard reports itself (needs the helper to have created the devices).
-void HidDirectEnable(bool on);
-void HidDirectShutdown();
 #endif
 
 bool IsVisible();
