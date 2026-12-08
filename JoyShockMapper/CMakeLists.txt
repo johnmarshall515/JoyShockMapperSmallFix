@@ -87,6 +87,7 @@ if (WINDOWS)
     target_sources (
         ${BINARY_NAME} PRIVATE
         src/win32/InputHelpers.cpp
+        src/win32/VirtualHid.cpp             include/VirtualHid.h
         src/win32/PlatformDefinitions.cpp
         src/win32/WindowsTrayIcon.cpp        include/win32/WindowsTrayIcon.h
         src/win32/Gamepad.cpp
@@ -186,10 +187,32 @@ if(SDL OR NOT DEFINED SDL)
     set(SDL_TEST_LIBRARY OFF)
     set(SDL_SHARED ON)
     set(SDL_TEST OFF)
+
+    # Build with libusb support for Switch 2 controllers
+    set(SDL_HIDAPI_LIBUSB ON)
+    set(SDL_HIDAPI_LIBUSB_SHARED OFF)
+
+    # Disable unused subsystems
+    set(SDL_AUDIO OFF)
+    set(SDL_CAMERA OFF)
+    set(SDL_DIALOG OFF)
+    set(SDL_GPU OFF)
+    set(SDL_HAPTIC OFF)
+    set(SDL_OFFSCREEN OFF)
+    set(SDL_POWER OFF)
+    set(SDL_RENDER OFF)
+    set(SDL_SENSOR OFF)
+    set(SDL_TRAY OFF)
+    set(SDL_VIDEO OFF)
+    set(SDL_VIRTUAL_JOYSTICK OFF)
+
+    # Set GIT_TAG to a recent main branch commit hash for GameSir support (no
+    # official SDL release includes it yet).
 	CPMAddPackage (
 		NAME SDL3
         GITHUB_REPOSITORY libsdl-org/SDL
-        GIT_TAG release-3.4.4
+        #GIT_TAG release-3.4.20
+        GIT_TAG 8668451f65f9b3fc63dc8d6ae34d7104cb2d5d1d
 	)
 	set_target_properties(SDL_uclibc PROPERTIES FOLDER "SDL")
     set_target_properties(SDL3-shared PROPERTIES FOLDER "SDL")
