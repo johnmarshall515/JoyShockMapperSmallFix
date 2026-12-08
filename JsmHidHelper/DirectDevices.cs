@@ -1,11 +1,11 @@
-// Direct mode support.
+// The virtual devices, and the control pipe JSM talks to.
 //
-// In direct mode JoyShockMapper writes its mouse and keyboard reports straight into HIDMaestro's shared memory
-// itself, so no input has to pass through this helper. The helper's only jobs are:
+// JoyShockMapper writes its mouse and keyboard reports straight into HIDMaestro's shared memory itself, so no input
+// has to pass through this helper. The helper's only jobs are:
 //   1. create two plain virtual devices (a mouse and a keyboard with simple standard report layouts), and
 //   2. loosen the permissions on the four kernel objects JSM needs, because HIDMaestro creates them so that only
 //      administrators can write to them, and JSM does not run as administrator.
-// JSM asks for this over the control pipe \\.\pipe\JSM_HID_Control and gets back the two device indices.
+// JSM asks for the device indices over the control pipe \\.\pipe\JSM_HID_Control and gets them back.
 //
 // The report layouts and the permission fix follow the FlexInput project (MIT license), which does the same.
 
@@ -161,6 +161,23 @@ static class DirectControlServer
 {
     private const string PipeName = "JSM_HID_Control";
 
+    // Used by "JsmHidHelper.exe --quit": ask the running helper to close.
+    public static int AskRunningHelperToQuit()
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+            client.Connect(3000);
+            client.WriteByte((byte)'Q');
+            client.Flush();
+            return 0;
+        }
+        catch
+        {
+            return 1; // not running
+        }
+    }
+
     public static void Run(DirectDevices direct, PipeSecurity security, CancellationToken ct, Action requestExit)
     {
         var request = new byte[1];
@@ -186,6 +203,7 @@ static class DirectControlServer
                     server.Write(reply, 0, reply.Length);
                     server.Flush();
                     server.WaitForPipeDrain();
+                    Program.TrimMemory();
                 }
             }
             catch (OperationCanceledException)
