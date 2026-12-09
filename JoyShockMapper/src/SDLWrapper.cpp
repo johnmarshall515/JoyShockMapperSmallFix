@@ -614,15 +614,16 @@ private:
 	// Waits until the next tick. Ticks are scheduled against absolute deadlines, so the average rate stays exact even
 	// though individual sleeps overshoot a little. TICK_SPIN_TIME is how long before each deadline the thread wakes
 	// up and busy-waits to land on it more exactly: 0 (default) never busy-waits, which keeps CPU use lowest.
-	void PollingTimer(double interval_ms)
+	void PollingTimer(uint64_t interval_ms)
 	{
-		const uint64_t interval_ns = uint64_t(interval_ms * 1000000.0);
+		const uint64_t interval_ns = interval_ms * 1000000ULL;
 		next_poll_time += interval_ns;
 
 		uint64_t now = SDL_GetTicksNS();
 		if (now < next_poll_time)
 		{
-			const float spin_us = SettingsManager::get<float>(SettingID::TICK_SPIN_TIME)->value();
+			const auto *spin_setting = SettingsManager::getV<float>(SettingID::TICK_SPIN_TIME);
+			const float spin_us = spin_setting ? spin_setting->value() : 0.f;
 			const uint64_t margin = spin_us > 0.f ? uint64_t(spin_us * 1000.f) : 0;
 
 			// Sleep until the deadline, minus the busy-wait margin.
@@ -685,9 +686,9 @@ private:
 	{
 	}
 
-	void PollingTimer(double interval_ms)
+	void PollingTimer(uint64_t interval_ms)
 	{
-		SDL_DelayNS(uint64_t(interval_ms * 1000000.0));
+		SDL_DelayNS(interval_ms * 1000000ULL);
 	}
 #endif // _WIN32
 
@@ -752,7 +753,7 @@ public:
 			}
 
 			auto tick_time = SettingsManager::get<float>(SettingID::TICK_TIME)->value();
-			PollingTimer(double(tick_time));
+			PollingTimer(uint64_t(tick_time));
 
 			lock_guard guard(controller_lock);
 			const uint64_t update_start = stats_on ? SDL_GetTicksNS() : 0;
