@@ -1,4 +1,6 @@
 #include "JoyShockMapper.h"
+#include <cctype>
+#include <fstream>
 #include "JSMVersion.h"
 #include "DigitalButton.h"
 #include "InputHelpers.h"
@@ -1960,6 +1962,38 @@ bool do_NO_GYRO_BUTTON()
 	return true;
 }
 
+#ifdef _WIN32
+// OnStartup.txt is only read after the console window exists, so peek at it first. That lets JSM minimize the window
+// the moment it is created instead of showing it for the whole startup.
+static bool startMinimizedRequested()
+{
+	for (const string &name : { string("OnStartup.txt"), string(BASE_JSM_CONFIG_FOLDER()) + "OnStartup.txt" })
+	{
+		ifstream file(name);
+		if (!file)
+			continue;
+		bool minimized = false;
+		string line;
+		while (getline(file, line))
+		{
+			auto comment = line.find('#');
+			if (comment != string::npos)
+				line.erase(comment);
+			string compact;
+			for (char ch : line)
+				if (!isspace(static_cast<unsigned char>(ch)))
+					compact += static_cast<char>(toupper(static_cast<unsigned char>(ch)));
+			if (compact == "START_MINIMIZED=ON")
+				minimized = true;
+			else if (compact == "START_MINIMIZED=OFF")
+				minimized = false;
+		}
+		return minimized;
+	}
+	return false;
+}
+#endif
+
 static void onStartMinimizedChange(Switch newValue)
 {
 #ifdef _WIN32
@@ -2412,8 +2446,7 @@ float filterHoldPressDelay(float c, float next)
 
 float filterTickTime(float c, float next)
 {
-	// Fractional values such as 1.5 are allowed (rounded to a tenth of a millisecond).
-	return max(1.f, min(100.f, round(next * 10.f) / 10.f));
+	return max(1.f, min(100.f, round(next)));
 }
 
 Mapping filterMapping(Mapping current, Mapping next)
@@ -3909,7 +3942,14 @@ int main(int argc, char *argv[])
 		mappings.push_back(newButton);
 	}
 	// console
+#ifdef _WIN32
+	const bool startMinimized = startMinimizedRequested();
+#endif
 	initConsole();
+#ifdef _WIN32
+	if (startMinimized)
+		UnhideConsole(); // minimize right away; with HIDE_MINIMIZED = ON it then goes to the notification area
+#endif
 	#ifndef _WIN32
 	// Set up the console to receive commands from the pipe
 	// This is only needed on non-Windows platforms
