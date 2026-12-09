@@ -706,7 +706,9 @@ public:
 		SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_JOYCON_HOME_LED, "0");
 		SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH_HOME_LED, "0");
 		SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
-		SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
+#ifdef SDL_HINT_JOYSTICK_THREAD
+		SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1"); // SDL 3.4 and earlier. Newer SDL replaced it with SDL_HINT_JOYSTICK_ASYNC, which we deliberately leave off.
+#endif
 		SDL_SetHintWithPriority(SDL_HINT_TIMER_RESOLUTION, "1", SDL_HINT_OVERRIDE);
 		SDL_Init(SDL_INIT_GAMEPAD);
 		SetMaxTimerResolution();
