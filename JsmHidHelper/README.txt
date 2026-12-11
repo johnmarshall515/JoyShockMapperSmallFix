@@ -10,6 +10,8 @@ Using it
 2. That's all. HID_HELPER is ON by default, so JSM starts the helper when it starts, connects to it, and closes it
    when JSM closes (only if JSM started it; a helper you started yourself is left running). To turn it off, add
    HID_HELPER = OFF to OnStartup.txt; setting it OFF while JSM is running disconnects and closes the helper right away.
+   JSM keeps a connection to the helper open while it runs, and the helper closes itself when that connection ends, so
+   it closes even if JSM crashes or is killed. A helper you started yourself is not tied to JSM and stays running.
 3. The first run asks for administrator rights and installs HIDMaestro's driver and a locally trusted
    certificate. The console prints "Virtual keyboard and mouse are ready." when it is working.
 

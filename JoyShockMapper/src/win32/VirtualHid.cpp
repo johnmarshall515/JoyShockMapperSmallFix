@@ -26,6 +26,7 @@
 #include <vector>
 
 static bool hidHelperIsRunning();
+static bool hidHelperStartedByJsm = false; // JSM started the helper, so JSM closes it again
 
 namespace
 {
@@ -158,6 +159,19 @@ namespace
 	std::atomic<bool> stopping{ false };
 	std::thread initThread, writerThread;
 	HANDLE wakeEvent = nullptr;
+	// While JSM owns the helper it keeps its connection to the helper open. The helper closes itself when that
+	// connection ends, which Windows does for us even if JSM crashes or is killed, so the helper is never left behind.
+	HANDLE leasePipe = INVALID_HANDLE_VALUE;
+	std::atomic<bool> leaseHeld{ false };
+
+	void closeLease()
+	{
+		if (leaseHeld.exchange(false) && leasePipe != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(leasePipe);
+			leasePipe = INVALID_HANDLE_VALUE;
+		}
+	}
 	std::mutex stateLock;
 	uint8_t mouseButtons = 0;
 	uint8_t kbdMods = 0;
@@ -172,6 +186,9 @@ namespace
 	// was closed (its devices are gone then, so reports would go nowhere: go back to SendInput).
 	void writerLoop()
 	{
+		// Frames that had to wait for the driver are sent from here. If this thread wakes late (the system is busy, as it
+		// is during a game) they arrive in a clump, which shows up as a stutter, so it runs at a high priority.
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 		int idleTicks = 0;
 		while (!stopping)
 		{
@@ -358,28 +375,42 @@ namespace
 				Sleep(500); // helper not up yet
 				continue;
 			}
-			char request = 'D';
+			// 'O': JSM started this helper and owns it. The helper closes when this connection does.
+			// 'D': someone else started it; just ask for the devices.
+			const bool owner = hidHelperStartedByJsm;
+			char request = owner ? 'O' : 'D';
 			DWORD n = 0;
 			int32_t reply[3] = {};
 			bool got = WriteFile(pipe, &request, 1, &n, nullptr) && n == 1 &&
 			  ReadFile(pipe, reply, sizeof(reply), &n, nullptr) && n == sizeof(reply);
-			CloseHandle(pipe);
 			if (!got)
 			{
+				CloseHandle(pipe);
 				Sleep(500);
 				continue;
 			}
 			if (reply[0] != 0)
 			{
+				CloseHandle(pipe);
 				std::cout << "JsmHidHelper could not create the virtual devices. Using SendInput.\n";
 				return;
 			}
 			if (!mouseDev.open(reply[1]) || !kbdDev.open(reply[2]))
 			{
+				CloseHandle(pipe);
 				std::cout << "Could not open the virtual devices (error " << GetLastError() << "). Using SendInput.\n";
 				mouseDev.close();
 				kbdDev.close();
 				return;
+			}
+			if (owner)
+			{
+				leasePipe = pipe;
+				leaseHeld = true;
+			}
+			else
+			{
+				CloseHandle(pipe);
 			}
 			mouseButtons = 0;
 			kbdMods = 0;
@@ -422,10 +453,13 @@ namespace
 		stopping = true;
 		kickWriter();
 		if (writerThread.joinable()) writerThread.join();
-		std::lock_guard<std::mutex> a(mouseDev.lock);
-		std::lock_guard<std::mutex> b(kbdDev.lock);
-		mouseDev.close();
-		kbdDev.close();
+		{
+			std::lock_guard<std::mutex> a(mouseDev.lock);
+			std::lock_guard<std::mutex> b(kbdDev.lock);
+			mouseDev.close();
+			kbdDev.close();
+		}
+		closeLease(); // tells an owned helper to close
 	}
 
 	void setEnabled(bool on)
@@ -496,8 +530,6 @@ bool VirtualHidMove(int dx, int dy)
 
 // ---- starting and stopping the helper from JSM ----
 
-static bool hidHelperStartedByJsm = false;
-
 static bool hidHelperIsRunning()
 {
 	// The helper holds a named mutex. If it was started elevated, a normal process may get "access denied"
@@ -567,10 +599,13 @@ HidHelperStart StartHidHelper()
 
 void StopHidHelper()
 {
-	setEnabled(false); // releases anything held and closes the shared memory first
-	if (!hidHelperStartedByJsm)
-		return;
+	const bool hadLease = leaseHeld;
+	setEnabled(false); // releases anything held, closes the shared memory, and ends the lease (which closes the helper)
+	const bool startedByJsm = hidHelperStartedByJsm;
 	hidHelperStartedByJsm = false;
+	if (hadLease || !startedByJsm)
+		return;
+	// No lease yet (the helper was still starting up): ask it to close.
 
 	// Ask the helper to close. It may still be installing its driver, so give its control pipe a few seconds.
 	for (int i = 0; i < 30; ++i)

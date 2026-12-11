@@ -312,8 +312,13 @@ void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, fl
 		{
 			TOUCH_POINT *downPoint = point0.isDown() ? &point0 : &point1;
 			FloatXY sens = js->getSetting<FloatXY>(SettingID::TOUCHPAD_SENS);
-			const bool smoothing = js->getSetting<Switch>(SettingID::TOUCHPAD_SMOOTHING) == Switch::ON;
-			const auto move = motion.oneFinger(downPoint->movX, downPoint->movY, chrono::steady_clock::now(), smoothing);
+			TouchpadMotion::Options options;
+			options.smoothing = js->getSetting<Switch>(SettingID::TOUCHPAD_SMOOTHING) == Switch::ON;
+			options.restRadius = js->getSetting(SettingID::TOUCHPAD_REST_RADIUS);
+			options.trackpad = js->getSetting<Switch>(SettingID::TOUCHPAD_TRACKPAD_MODE) == Switch::ON;
+			options.trackpadThreshold = js->getSetting(SettingID::TOUCHPAD_TRACKPAD_THRESHOLD);
+			options.padWidthUnits = tpSize.x();
+			const auto move = motion.oneFinger(downPoint->movX, downPoint->movY, chrono::steady_clock::now(), options);
 			moveMouse(move.x * sens.x(), move.y * sens.y());
 		}
 		else
@@ -3431,6 +3436,24 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	SettingsManager::add(touchpad_smoothing);
 	commandRegistry->add((new JSMAssignment<Switch>(*touchpad_smoothing))
 	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, the touchpad reports less often than JoyShockMapper reads it, so the cursor can move in bursts. When ON, JoyShockMapper keeps the cursor moving at the finger's recent speed between reports and corrects it with the next report. This adds no delay; the cursor can run ahead of a stopping finger by at most one touchpad step. Set OFF for the plain movement."));
+
+	auto touchpad_rest_radius = new JSMSetting<float>(SettingID::TOUCHPAD_REST_RADIUS, 4.f);
+	touchpad_rest_radius->setFilter(&filterFloat);
+	SettingsManager::add(touchpad_rest_radius);
+	commandRegistry->add((new JSMAssignment<float>(*touchpad_rest_radius))
+	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, a finger resting on the touchpad still reports tiny movements, which would make the cursor creep. Movement is held back until the finger has travelled more than this many touchpad units (the touchpad is about 1920 units wide), then all of it is released at once, so nothing is lost. Raise it if the cursor still creeps while your finger rests; lower it or use 0 to turn it off. Default is 4."));
+
+	auto touchpad_trackpad_mode = new JSMSetting<Switch>(SettingID::TOUCHPAD_TRACKPAD_MODE, Switch::OFF);
+	touchpad_trackpad_mode->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	SettingsManager::add(touchpad_trackpad_mode);
+	commandRegistry->add((new JSMAssignment<Switch>(*touchpad_trackpad_mode))
+	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, ON gives the cursor a laptop-trackpad response: slow finger movement moves the cursor slower than the finger for fine control, and a fast flick speeds up so it can cross the screen. This is libinput's touchpad acceleration curve, the same one PadForge's Trackpad mode uses. OFF (default) moves the cursor in proportion to the finger, scaled by TOUCHPAD_SENS."));
+
+	auto touchpad_trackpad_threshold = new JSMSetting<float>(SettingID::TOUCHPAD_TRACKPAD_THRESHOLD, 130.f);
+	touchpad_trackpad_threshold->setFilter(&filterFloat);
+	SettingsManager::add(touchpad_trackpad_threshold);
+	commandRegistry->add((new JSMAssignment<float>(*touchpad_trackpad_threshold))
+	                       ->setHelp("Used by TOUCHPAD_TRACKPAD_MODE. The finger speed, in millimetres per second, above which the cursor starts to speed up. Lower values make flicks cross the screen with less effort. Default is 130, libinput's own default."));
 
 	auto tick_time = new JSMSetting<float>(SettingID::TICK_TIME, 3);
 	tick_time->setFilter(&filterTickTime);

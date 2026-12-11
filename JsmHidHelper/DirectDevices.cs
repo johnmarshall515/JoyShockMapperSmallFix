@@ -180,39 +180,83 @@ static class DirectControlServer
 
     public static void Run(DirectDevices direct, PipeSecurity security, CancellationToken ct, Action requestExit)
     {
-        var request = new byte[1];
         while (!ct.IsCancellationRequested)
         {
-            using var server = NamedPipeServerStreamAcl.Create(PipeName, PipeDirection.InOut, 1,
+            var server = NamedPipeServerStreamAcl.Create(PipeName, PipeDirection.InOut, 4,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 64, 64, security);
             try
             {
                 server.WaitForConnectionAsync(ct).GetAwaiter().GetResult();
-                int n = server.ReadAsync(request, 0, 1, ct).GetAwaiter().GetResult();
-                if (n == 1 && request[0] == (byte)'Q')
-                {
-                    requestExit(); // "JsmHidHelper.exe --quit"
-                }
-                else if (n == 1 && request[0] == (byte)'D')
-                {
-                    var (status, mouse, keyboard) = direct.Ensure();
-                    var reply = new byte[12];
-                    BitConverter.TryWriteBytes(reply.AsSpan(0, 4), status);
-                    BitConverter.TryWriteBytes(reply.AsSpan(4, 4), mouse);
-                    BitConverter.TryWriteBytes(reply.AsSpan(8, 4), keyboard);
-                    server.Write(reply, 0, reply.Length);
-                    server.Flush();
-                    server.WaitForPipeDrain();
-                    Program.TrimMemory();
-                }
             }
             catch (OperationCanceledException)
             {
+                server.Dispose();
                 break;
             }
             catch (IOException)
             {
-                // client went away; wait for the next one
+                server.Dispose();
+                continue;
+            }
+            // Each connection is handled on its own, so a JSM that keeps its connection open does not stop
+            // "JsmHidHelper.exe --quit" from getting through.
+            Task.Run(() => Handle(server, direct, ct, requestExit));
+        }
+    }
+
+    // Requests (one byte):
+    //   'Q'  close the helper.
+    //   'D'  reply with the two device indices, then hang up. The helper keeps running.
+    //   'O'  same reply, but the caller owns this helper: the connection is kept open, and when it closes (JSM
+    //        closed, crashed, or was killed) the helper closes too.
+    private static void Handle(NamedPipeServerStream server, DirectDevices direct, CancellationToken ct, Action requestExit)
+    {
+        bool lease = false;
+        using (server)
+        {
+            try
+            {
+                var request = new byte[1];
+                if (server.ReadAsync(request, 0, 1, ct).GetAwaiter().GetResult() != 1)
+                    return;
+                if (request[0] == (byte)'Q')
+                {
+                    requestExit();
+                    return;
+                }
+                if (request[0] != (byte)'D' && request[0] != (byte)'O')
+                    return;
+
+                var (status, mouse, keyboard) = direct.Ensure();
+                var reply = new byte[12];
+                BitConverter.TryWriteBytes(reply.AsSpan(0, 4), status);
+                BitConverter.TryWriteBytes(reply.AsSpan(4, 4), mouse);
+                BitConverter.TryWriteBytes(reply.AsSpan(8, 4), keyboard);
+                server.Write(reply, 0, reply.Length);
+                server.Flush();
+                Program.TrimMemory();
+
+                if (request[0] == (byte)'D')
+                {
+                    server.WaitForPipeDrain();
+                    return;
+                }
+
+                lease = true;
+                while (!ct.IsCancellationRequested)
+                {
+                    if (server.ReadAsync(request, 0, 1, ct).GetAwaiter().GetResult() == 0)
+                        break; // the owner closed its end
+                }
+                requestExit();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (IOException)
+            {
+                if (lease)
+                    requestExit(); // the owner went away abruptly
             }
         }
     }
