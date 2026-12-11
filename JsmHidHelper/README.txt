@@ -6,13 +6,10 @@ there is nothing else to download or install.
 
 Using it
 --------
-1. Put JsmHidHelper.exe in the same folder as JoyShockMapper.exe. A new JoyShockMapper build contains only
-   JoyShockMapper.exe and its DLLs, so copy JsmHidHelper.exe next to it again every time you unzip a new build.
-   If it is missing, JSM shows a message saying so and uses normal SendInput.
-2. Add this line to OnStartup.txt:
-     HID_HELPER = ON
-   JSM starts the helper when it starts, connects to it, and closes it when JSM closes (only if JSM started
-   it; a helper you started yourself is left running). HID_HELPER = OFF disconnects and closes it right away.
+1. Put JsmHidHelper.exe in the same folder as JoyShockMapper.exe.
+2. That's all. HID_HELPER is ON by default, so JSM starts the helper when it starts, connects to it, and closes it
+   when JSM closes (only if JSM started it; a helper you started yourself is left running). To turn it off, add
+   HID_HELPER = OFF to OnStartup.txt; setting it OFF while JSM is running disconnects and closes the helper right away.
 3. The first run asks for administrator rights and installs HIDMaestro's driver and a locally trusted
    certificate. The console prints "Virtual keyboard and mouse are ready." when it is working.
 
@@ -24,13 +21,10 @@ To close a helper that JSM did not start, run:   JsmHidHelper.exe --quit
 
 No administrator (UAC) prompt each time
 ---------------------------------------
-If JoyShockMapper starts minimized or at login, the prompt can be easy to miss. Instead, create a scheduled task once,
-in an administrator command prompt (adjust the path). JSM runs this task automatically if it exists (and falls back
-to the normal prompt if it does not start the helper), and the task never starts on its own:
+Create a scheduled task once, in an administrator command prompt (adjust the path). JSM runs this task
+automatically if it exists, and the task never starts on its own:
   schtasks /create /tn "JsmHidHelper" /tr "\"C:\path\to\JsmHidHelper.exe\"" /sc once /st 00:00 /rl highest
-Security note: a task like this starts the helper with administrator rights and no prompt. If JsmHidHelper.exe sits in a
-folder that normal programs can modify, malware running as you could replace it and gain administrator rights. Keep it
-in a folder only administrators can write to (for example under C:\Program Files) if that matters to you.
+
 
 Building it
 -----------

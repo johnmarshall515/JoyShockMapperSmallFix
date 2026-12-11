@@ -24,7 +24,6 @@ void SettingsManager::resetAllSettings()
 			SettingID::JSM_DIRECTORY,
 			SettingID::HIDE_MINIMIZED,
 			SettingID::HID_HELPER,
-			SettingID::START_MINIMIZED,
 			SettingID::TICK_SPIN_TIME,
 			SettingID::VIRTUAL_CONTROLLER,
 			SettingID::ADAPTIVE_TRIGGER,

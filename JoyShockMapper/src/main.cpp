@@ -1,6 +1,4 @@
 #include "JoyShockMapper.h"
-#include <cctype>
-#include <fstream>
 #include "JSMVersion.h"
 #include "DigitalButton.h"
 #include "InputHelpers.h"
@@ -12,6 +10,7 @@
 #include "AutoConnect.h"
 #include "SettingsManager.h"
 #include "JoyShock.h"
+#include "TouchpadMotion.h"
 #include "Telemetry.h"
 #include "NaturalCurve.h"
 #include "PowerCurve.h"
@@ -291,13 +290,35 @@ void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, fl
 		//	js->_touchScrollX.reset(js->_timeNow);
 		//	js->_touchScrollY.reset(js->_timeNow);
 		//  if (point0.isDown() ^ point1.isDown()) // XOR
-		if (point0.isDown() || point1.isDown())
+		static unordered_map<int, TouchpadMotion> touchpadMotion; // one per controller, guarded by callback_lock
+		TouchpadMotion &motion = touchpadMotion[jcHandle];
+		const float scrollSens = js->getSetting(SettingID::TOUCHPAD_SCROLL_SENS);
+		if (point0.isDown() && point1.isDown() && scrollSens != 0.f)
+		{
+			// Two fingers scroll. Only movement while the same two fingers stay down counts.
+			if (prevState.t0Down && prevState.t1Down)
+			{
+				const int notches = motion.twoFingers((point0.movY + point1.movY) * 0.5f, tpSize.y(), scrollSens);
+				static const KeyCode wheelUp("SCROLLUP"), wheelDown("SCROLLDOWN");
+				for (int i = 0; i < abs(notches); ++i)
+					pressKey(notches > 0 ? wheelUp : wheelDown, true);
+			}
+			else
+			{
+				motion.lift();
+			}
+		}
+		else if (point0.isDown() || point1.isDown())
 		{
 			TOUCH_POINT *downPoint = point0.isDown() ? &point0 : &point1;
 			FloatXY sens = js->getSetting<FloatXY>(SettingID::TOUCHPAD_SENS);
-			// if(downPoint->movX || downPoint->movY) cout << "Moving the cursor by " << dec << int(downPoint->movX) << " h and " << int(downPoint->movY) << " v\n";
-			moveMouse(downPoint->movX * sens.x(), downPoint->movY * sens.y());
-			// Ignore second touch point in this mode for now until gestures gets handled here
+			const bool smoothing = js->getSetting<Switch>(SettingID::TOUCHPAD_SMOOTHING) == Switch::ON;
+			const auto move = motion.oneFinger(downPoint->movX, downPoint->movY, chrono::steady_clock::now(), smoothing);
+			moveMouse(move.x * sens.x(), move.y * sens.y());
+		}
+		else
+		{
+			motion.lift();
 		}
 		//}
 	}
@@ -1962,46 +1983,6 @@ bool do_NO_GYRO_BUTTON()
 	return true;
 }
 
-#ifdef _WIN32
-// OnStartup.txt is only read after the console window exists, so peek at it first. That lets JSM minimize the window
-// the moment it is created instead of showing it for the whole startup.
-static bool startMinimizedRequested()
-{
-	for (const string &name : { string("OnStartup.txt"), string(BASE_JSM_CONFIG_FOLDER()) + "OnStartup.txt" })
-	{
-		ifstream file(name);
-		if (!file)
-			continue;
-		bool minimized = false;
-		string line;
-		while (getline(file, line))
-		{
-			auto comment = line.find('#');
-			if (comment != string::npos)
-				line.erase(comment);
-			string compact;
-			for (char ch : line)
-				if (!isspace(static_cast<unsigned char>(ch)))
-					compact += static_cast<char>(toupper(static_cast<unsigned char>(ch)));
-			if (compact == "START_MINIMIZED=ON")
-				minimized = true;
-			else if (compact == "START_MINIMIZED=OFF")
-				minimized = false;
-		}
-		return minimized;
-	}
-	return false;
-}
-#endif
-
-static void onStartMinimizedChange(Switch newValue)
-{
-#ifdef _WIN32
-	if (newValue == Switch::ON && !isConsoleMinimized())
-		UnhideConsole(); // shows the window minimized; with HIDE_MINIMIZED = ON it then goes to the tray
-#endif
-}
-
 static void onHidHelperChange(Switch newValue)
 {
 #ifdef _WIN32
@@ -2016,7 +1997,7 @@ static void onHidHelperChange(Switch newValue)
 			COUT << "JsmHidHelper is already running.\n";
 			break;
 		case HidHelperStart::NotFound:
-			CERR << "JsmHidHelper.exe was not found next to JoyShockMapper.exe.\n";
+			COUT << "JsmHidHelper.exe was not found next to JoyShockMapper.exe, so JSM is using normal SendInput. Set HID_HELPER = OFF to stop looking for it.\n";
 			break;
 		case HidHelperStart::Failed:
 			CERR << "JsmHidHelper could not be started (was the administrator prompt declined?).\n";
@@ -3439,6 +3420,18 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	commandRegistry->add((new JSMAssignment<float>("DBL_PRESS_WINDOW", *dbl_press_window))
 	                       ->setHelp("Sets the amount of time in milliseconds within which the user needs to press a button twice before enabling the double press mappings. This setting does not support modeshift."));
 
+	auto touchpad_scroll_sens = new JSMSetting<float>(SettingID::TOUCHPAD_SCROLL_SENS, 120.f);
+	touchpad_scroll_sens->setFilter(&filterFloat);
+	SettingsManager::add(touchpad_scroll_sens);
+	commandRegistry->add((new JSMAssignment<float>(*touchpad_scroll_sens))
+	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, sliding two fingers on the touchpad scrolls. This is how many scroll clicks a slide the full height of the touchpad gives. Use a negative value to reverse the direction and 0 to turn two-finger scrolling off (then only the first finger moves the cursor). Default is 120."));
+
+	auto touchpad_smoothing = new JSMSetting<Switch>(SettingID::TOUCHPAD_SMOOTHING, Switch::ON);
+	touchpad_smoothing->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	SettingsManager::add(touchpad_smoothing);
+	commandRegistry->add((new JSMAssignment<Switch>(*touchpad_smoothing))
+	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, the touchpad reports less often than JoyShockMapper reads it, so the cursor can move in bursts. When ON, JoyShockMapper keeps the cursor moving at the finger's recent speed between reports and corrects it with the next report. This adds no delay; the cursor can run ahead of a stopping finger by at most one touchpad step. Set OFF for the plain movement."));
+
 	auto tick_time = new JSMSetting<float>(SettingID::TICK_TIME, 3);
 	tick_time->setFilter(&filterTickTime);
 	SettingsManager::add(tick_time);
@@ -3644,19 +3637,13 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	commandRegistry->add((new JSMAssignment<Switch>("HIDE_MINIMIZED", *hide_minimized))
 	                       ->setHelp("JSM will be hidden in the notification area when minimized if this setting is ON. Otherwise it stays in the taskbar."));
 
-	auto hid_helper = new JSMVariable<Switch>(Switch::OFF);
+	auto hid_helper = new JSMVariable<Switch>(Switch::ON);
 	hid_helper->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
 	hid_helper->addOnChangeListener(&onHidHelperChange);
 	SettingsManager::add(SettingID::HID_HELPER, hid_helper);
 	commandRegistry->add((new JSMAssignment<Switch>("HID_HELPER", *hid_helper))
-	                       ->setHelp("Windows only. When ON, JoyShockMapper starts JsmHidHelper.exe (found next to JoyShockMapper.exe) so JoyShockMapper can send keyboard and mouse input through a virtual keyboard and mouse that games see as real hardware. Until the virtual devices are ready, and if the helper is closed, JSM uses normal SendInput. When OFF, or when JSM closes, JSM closes the helper again, but only if JSM was the one that started it. Put HID_HELPER = ON in OnStartup.txt to use it every time. This setting is not reset by RESET_MAPPINGS."));
+	                       ->setHelp("Windows only. ON by default. JoyShockMapper starts JsmHidHelper.exe (found next to JoyShockMapper.exe) so it can send keyboard and mouse input through a virtual keyboard and mouse that games see as real hardware. Until the virtual devices are ready, and if the helper is not found or is closed, JSM uses normal SendInput. When this is set OFF, or when JSM closes, JSM closes the helper again, but only if JSM was the one that started it. Put HID_HELPER = OFF in OnStartup.txt to turn it off. This setting is not reset by RESET_MAPPINGS."));
 
-	auto start_minimized = new JSMVariable<Switch>(Switch::OFF);
-	start_minimized->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
-	start_minimized->addOnChangeListener(&onStartMinimizedChange);
-	SettingsManager::add(SettingID::START_MINIMIZED, start_minimized);
-	commandRegistry->add((new JSMAssignment<Switch>("START_MINIMIZED", *start_minimized))
-	                       ->setHelp("Windows only. When ON, JoyShockMapper minimizes itself as soon as this setting is read. Put START_MINIMIZED = ON in OnStartup.txt to start minimized. Combine it with HIDE_MINIMIZED = ON to start hidden in the notification area. This setting is not reset by RESET_MAPPINGS."));
 
 	auto tick_spin_time = new JSMVariable<float>(0.f);
 	tick_spin_time->setFilter(&filterPositive);
@@ -3942,14 +3929,7 @@ int main(int argc, char *argv[])
 		mappings.push_back(newButton);
 	}
 	// console
-#ifdef _WIN32
-	const bool startMinimized = startMinimizedRequested();
-#endif
 	initConsole();
-#ifdef _WIN32
-	if (startMinimized)
-		UnhideConsole(); // minimize right away; with HIDE_MINIMIZED = ON it then goes to the notification area
-#endif
 	#ifndef _WIN32
 	// Set up the console to receive commands from the pipe
 	// This is only needed on non-Windows platforms
@@ -4079,6 +4059,13 @@ int main(int argc, char *argv[])
 		COUT_INFO << "OnStartup.txt";
 		COUT << " file to load.\n";
 	}
+
+#ifdef _WIN32
+	// HID_HELPER is ON by default, and its change listener only runs when the value changes, so start it here, after
+	// OnStartup.txt has had the chance to turn it OFF.
+	if (SettingsManager::getV<Switch>(SettingID::HID_HELPER)->value() == Switch::ON)
+		onHidHelperChange(Switch::ON);
+#endif
 
 	for (int i = 0; i < argc; ++i)
 	{

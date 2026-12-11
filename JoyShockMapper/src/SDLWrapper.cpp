@@ -740,8 +740,12 @@ public:
 						ReleaseHighTimerResolution();
 						highResActive = false;
 					}
-					deviceAdded.wait_for(lk, std::chrono::milliseconds(250),
+					deviceAdded.wait_for(lk, std::chrono::milliseconds(100),
 					  [this] { return !_controllerMap.empty() || !keep_polling; });
+					// SDL only notices a controller being turned on or off while it is being updated, and
+					// AutoConnect relies on that to see a controller come back. Keep it updated while idle.
+					if (keep_polling && _controllerMap.empty())
+						SDL_UpdateGamepads();
 					continue;
 				}
 			}

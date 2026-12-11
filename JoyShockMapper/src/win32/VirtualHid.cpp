@@ -27,15 +27,6 @@
 
 static bool hidHelperIsRunning();
 
-// JSM's console is often minimized or hidden, so a message printed there goes unseen. Problems that stop the virtual
-// keyboard and mouse from working are shown in a message box instead (on its own thread, so startup is not blocked).
-static void showPopup(std::wstring text)
-{
-	std::thread([text]()
-	  { MessageBoxW(nullptr, text.c_str(), L"JoyShockMapper", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST); })
-	  .detach();
-}
-
 namespace
 {
 	constexpr size_t INPUT_SIZE = 362;      // Global\HIDMaestroInput{i}
@@ -381,15 +372,11 @@ namespace
 			if (reply[0] != 0)
 			{
 				std::cout << "JsmHidHelper could not create the virtual devices. Using SendInput.\n";
-				showPopup(L"JsmHidHelper could not create the virtual keyboard and mouse. JoyShockMapper is using normal SendInput instead.");
 				return;
 			}
 			if (!mouseDev.open(reply[1]) || !kbdDev.open(reply[2]))
 			{
-				const DWORD openError = GetLastError();
-				std::cout << "Could not open the virtual devices (error " << openError << "). Using SendInput.\n";
-				showPopup(L"JoyShockMapper could not open the virtual keyboard and mouse (error " + std::to_wstring(openError) +
-				  L"). It is using normal SendInput instead.");
+				std::cout << "Could not open the virtual devices (error " << GetLastError() << "). Using SendInput.\n";
 				mouseDev.close();
 				kbdDev.close();
 				return;
@@ -402,10 +389,7 @@ namespace
 			return;
 		}
 		if (enabled && !stopping)
-		{
 			std::cout << "Could not reach JsmHidHelper. Using SendInput.\n";
-			showPopup(L"JoyShockMapper could not reach JsmHidHelper after 60 seconds (was the administrator prompt answered?). It is using normal SendInput instead.");
-		}
 	}
 
 	// Release everything that is held, stop writing, close the shared memory.
@@ -527,19 +511,43 @@ static bool hidHelperIsRunning()
 	return GetLastError() == ERROR_ACCESS_DENIED;
 }
 
-// Starts JsmHidHelper.exe from JSM's own folder, asking for administrator rights (the UAC prompt).
-static HidHelperStart launchHelperElevated()
+HidHelperStart StartHidHelper()
 {
+	if (enabled || hidHelperIsRunning()) // already started (HID_HELPER can be applied more than once at startup)
+	{
+		setEnabled(true);
+		return HidHelperStart::AlreadyRunning;
+	}
+
+	// 1. If the user made a scheduled task named JsmHidHelper (see the helper's README), run it: no UAC prompt.
+	{
+		wchar_t cmd[] = L"schtasks.exe /run /tn JsmHidHelper";
+		STARTUPINFOW si{};
+		si.cb = sizeof(si);
+		PROCESS_INFORMATION pi{};
+		if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+		{
+			DWORD code = 1;
+			if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0)
+				GetExitCodeProcess(pi.hProcess, &code);
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+			if (code == 0)
+			{
+				hidHelperStartedByJsm = true;
+				setEnabled(true);
+				return HidHelperStart::Started;
+			}
+		}
+	}
+
+	// 2. Otherwise start JsmHidHelper.exe from JSM's own folder, asking for administrator rights.
 	wchar_t exePath[MAX_PATH] = {};
 	GetModuleFileNameW(nullptr, exePath, MAX_PATH);
 	std::filesystem::path dir = std::filesystem::path(exePath).parent_path();
 	std::filesystem::path helper = dir / L"JsmHidHelper.exe";
 	if (!std::filesystem::exists(helper))
-	{
-		showPopup(L"JsmHidHelper.exe was not found, so JoyShockMapper is using normal SendInput.\n\nIt must be in the same folder as JoyShockMapper.exe:\n" +
-		  dir.wstring() + L"\n\n(Copy it there again if you unzipped a new JoyShockMapper build.)");
 		return HidHelperStart::NotFound;
-	}
 
 	SHELLEXECUTEINFOW sei{};
 	sei.cbSize = sizeof(sei);
@@ -547,64 +555,14 @@ static HidHelperStart launchHelperElevated()
 	sei.lpVerb = L"runas";
 	sei.lpFile = helper.c_str();
 	sei.lpDirectory = dir.c_str();
-	sei.nShow = SW_SHOWNORMAL;
+	sei.nShow = SW_HIDE;
 	if (!ShellExecuteExW(&sei))
-	{
-		showPopup(L"JsmHidHelper could not be started (the administrator prompt was declined or failed), so JoyShockMapper is using normal SendInput.");
 		return HidHelperStart::Failed;
-	}
 	if (sei.hProcess)
 		CloseHandle(sei.hProcess);
 	hidHelperStartedByJsm = true;
+	setEnabled(true);
 	return HidHelperStart::Started;
-}
-
-// If the user made a scheduled task named JsmHidHelper (see the helper's README), run it: no UAC prompt.
-static bool runHelperScheduledTask()
-{
-	wchar_t cmd[] = L"schtasks.exe /run /tn JsmHidHelper";
-	STARTUPINFOW si{};
-	si.cb = sizeof(si);
-	PROCESS_INFORMATION pi{};
-	if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-		return false;
-	DWORD code = 1;
-	if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0)
-		GetExitCodeProcess(pi.hProcess, &code);
-	CloseHandle(pi.hThread);
-	CloseHandle(pi.hProcess);
-	return code == 0;
-}
-
-HidHelperStart StartHidHelper()
-{
-	if (hidHelperIsRunning())
-	{
-		setEnabled(true);
-		return HidHelperStart::AlreadyRunning;
-	}
-
-	if (runHelperScheduledTask())
-	{
-		hidHelperStartedByJsm = true;
-		setEnabled(true);
-		// A task that no longer works (for example it points at a file that was moved) still reports success. If the
-		// helper has not appeared after ten seconds, fall back to starting it with the normal administrator prompt.
-		std::thread([]()
-		  {
-			  for (int i = 0; i < 20 && enabled && !hidHelperIsRunning(); ++i)
-				  Sleep(500);
-			  if (enabled && !hidHelperIsRunning())
-				  launchHelperElevated();
-		  })
-		  .detach();
-		return HidHelperStart::Started;
-	}
-
-	HidHelperStart result = launchHelperElevated();
-	if (result == HidHelperStart::Started)
-		setEnabled(true);
-	return result;
 }
 
 void StopHidHelper()
