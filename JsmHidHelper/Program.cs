@@ -53,8 +53,10 @@ static class Program
             var security = new PipeSecurity();
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Deny));
-            security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User!, PipeAccessRights.ReadWrite,
-                AccessControlType.Allow));
+            // CreateNewInstance matters: the control pipe has several connections open at once (JSM's, and a
+            // possible --quit), and Windows refuses to create a second instance unless the permissions allow it.
+            security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User!,
+                PipeAccessRights.ReadWrite | PipeAccessRights.CreateNewInstance, AccessControlType.Allow));
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Allow));
 
