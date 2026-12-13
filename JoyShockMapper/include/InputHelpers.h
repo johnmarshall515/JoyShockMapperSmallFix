@@ -178,6 +178,8 @@ enum class HidHelperStart { Started, AlreadyRunning, NotFound, Failed };
 HidHelperStart StartHidHelper();
 // Disconnects, and closes the helper if JSM was the one that started it.
 void StopHidHelper();
+// A mouse wheel movement in 120ths of a notch (positive scrolls up), for smooth scrolling.
+void SendSmoothScroll(int wheelUnits);
 #endif
 
 bool IsVisible();

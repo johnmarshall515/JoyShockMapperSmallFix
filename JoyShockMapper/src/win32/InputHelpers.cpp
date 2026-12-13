@@ -57,6 +57,15 @@ unordered_map<WORD, tuple<DWORD, DWORD, DWORD>> mouseMaps = {
 };
 
 // send mouse button
+void SendSmoothScroll(int wheelUnits)
+{
+	INPUT input = {};
+	input.type = INPUT_MOUSE;
+	input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+	input.mi.mouseData = static_cast<DWORD>(wheelUnits); // signed, in 120ths of a notch
+	SendInput(1, &input, sizeof(input));
+}
+
 int pressMouse(KeyCode vkKey, bool isPressed)
 {
 	if (VirtualHidMouse(vkKey.code, isPressed))

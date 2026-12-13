@@ -291,22 +291,20 @@ void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, fl
 		//	js->_touchScrollY.reset(js->_timeNow);
 		//  if (point0.isDown() ^ point1.isDown()) // XOR
 		static unordered_map<int, TouchpadMotion> touchpadMotion; // one per controller, guarded by callback_lock
+		static const bool touchStats = (TouchpadMotion::statsEnabled = std::getenv("JSM_TOUCH_STATS") != nullptr); // prints how regularly the touchpad reports
+		(void)touchStats;
 		TouchpadMotion &motion = touchpadMotion[jcHandle];
+		const auto now = chrono::steady_clock::now();
 		const float scrollSens = js->getSetting(SettingID::TOUCHPAD_SCROLL_SENS);
+		const float inertia = scrollSens != 0.f ? js->getSetting(SettingID::TOUCHPAD_SCROLL_INERTIA) : 0.f;
+		float scrollNotches = 0.f; // this tick's scroll, in notches; positive scrolls up
 		if (point0.isDown() && point1.isDown() && scrollSens != 0.f)
 		{
 			// Two fingers scroll. Only movement while the same two fingers stay down counts.
 			if (prevState.t0Down && prevState.t1Down)
-			{
-				const int notches = motion.twoFingers((point0.movY + point1.movY) * 0.5f, tpSize.y(), scrollSens);
-				static const KeyCode wheelUp("SCROLLUP"), wheelDown("SCROLLDOWN");
-				for (int i = 0; i < abs(notches); ++i)
-					pressKey(notches > 0 ? wheelUp : wheelDown, true);
-			}
+				scrollNotches = motion.twoFingers((point0.movY + point1.movY) * 0.5f, tpSize.y(), scrollSens, now);
 			else
-			{
-				motion.lift();
-			}
+				motion.stopCursor();
 		}
 		else if (point0.isDown() || point1.isDown())
 		{
@@ -318,12 +316,32 @@ void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, fl
 			options.trackpad = js->getSetting<Switch>(SettingID::TOUCHPAD_TRACKPAD_MODE) == Switch::ON;
 			options.trackpadThreshold = js->getSetting(SettingID::TOUCHPAD_TRACKPAD_THRESHOLD);
 			options.padWidthUnits = tpSize.x();
-			const auto move = motion.oneFinger(downPoint->movX, downPoint->movY, chrono::steady_clock::now(), options);
+			options.bridgeLimit = js->getSetting(SettingID::TOUCHPAD_BRIDGE_LIMIT) / 1000.f;
+			const auto move = motion.oneFinger(downPoint->movX, downPoint->movY, now, options);
 			moveMouse(move.x * sens.x(), move.y * sens.y());
 		}
 		else
 		{
-			motion.lift();
+			scrollNotches = motion.fingersUp(now, inertia); // the scroll coasting to a stop, if one was going
+		}
+		if (scrollNotches != 0.f)
+		{
+#ifdef _WIN32
+			if (js->getSetting<Switch>(SettingID::TOUCHPAD_SCROLL_SMOOTH) == Switch::ON)
+			{
+				// Fine steps (1/120 of a notch), like a laptop's precision touchpad.
+				const int units = motion.smoothUnits(scrollNotches);
+				if (units != 0)
+					SendSmoothScroll(units);
+			}
+			else
+#endif
+			{
+				static const KeyCode wheelUp("SCROLLUP"), wheelDown("SCROLLDOWN");
+				const int notches = motion.wholeNotches(scrollNotches);
+				for (int i = 0; i < abs(notches); ++i)
+					pressKey(notches > 0 ? wheelUp : wheelDown, true);
+			}
 		}
 		//}
 	}
@@ -3454,6 +3472,24 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	SettingsManager::add(touchpad_trackpad_threshold);
 	commandRegistry->add((new JSMAssignment<float>(*touchpad_trackpad_threshold))
 	                       ->setHelp("Used by TOUCHPAD_TRACKPAD_MODE. The finger speed, in millimetres per second, above which the cursor starts to speed up. Lower values make flicks cross the screen with less effort. Default is 130, libinput's own default."));
+
+	auto touchpad_bridge_limit = new JSMSetting<float>(SettingID::TOUCHPAD_BRIDGE_LIMIT, 25.f);
+	touchpad_bridge_limit->setFilter(&filterFloat);
+	SettingsManager::add(touchpad_bridge_limit);
+	commandRegistry->add((new JSMAssignment<float>(*touchpad_bridge_limit))
+	                       ->setHelp("Used by TOUCHPAD_SMOOTHING. Over Bluetooth the touchpad sometimes goes quiet for ten milliseconds or more and then reports in one go. To avoid a stutter, the cursor keeps moving at the finger's recent speed during such a gap, for as long as this connection's gaps have been, and never longer than this many milliseconds. The cost is that when your finger really stops, the cursor can run on a little further. Lower it if the cursor overshoots when you stop; raise it if it still stutters. 0 only carries movement across a normal gap. Default is 25."));
+
+	auto touchpad_scroll_smooth = new JSMSetting<Switch>(SettingID::TOUCHPAD_SCROLL_SMOOTH, Switch::ON);
+	touchpad_scroll_smooth->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	SettingsManager::add(touchpad_scroll_smooth);
+	commandRegistry->add((new JSMAssignment<Switch>(*touchpad_scroll_smooth))
+	                       ->setHelp("Windows only. When ON, two-finger touchpad scrolling sends the mouse wheel in fine steps, a hundred and twentieth of a notch at a time, so scrolling follows your fingers smoothly like a laptop's precision touchpad, in programs that support it (browsers, Office, and most modern programs). When OFF it sends whole notches only. Default is ON."));
+
+	auto touchpad_scroll_inertia = new JSMSetting<float>(SettingID::TOUCHPAD_SCROLL_INERTIA, 0.35f);
+	touchpad_scroll_inertia->setFilter(&filterFloat);
+	SettingsManager::add(touchpad_scroll_inertia);
+	commandRegistry->add((new JSMAssignment<float>(*touchpad_scroll_inertia))
+	                       ->setHelp("When you lift your fingers from a two-finger scroll, the scrolling carries on and slows to a stop, like a laptop trackpad. This is how long that takes to slow down, in seconds (larger values coast further). Touching the pad again stops it. 0 turns it off. Default is 0.35."));
 
 	auto tick_time = new JSMSetting<float>(SettingID::TICK_TIME, 3);
 	tick_time->setFilter(&filterTickTime);
