@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <iostream>
 
 // Per-controller helper for TouchpadMode::MOUSE.
 //
@@ -10,12 +9,12 @@
 //   1. Rest gate: a finger resting on the pad still reports tiny coordinate changes. Movement is held back until the
 //      finger has really travelled more than a small radius, then everything held is released at once, so nothing is
 //      lost. When the finger has stopped moving for a moment the gate closes again.
-//   2. Smoothing: JSM is polled faster than the touchpad reports, and over Bluetooth the reports also arrive in
-//      bursts with gaps of ten milliseconds or more. Between reports the cursor keeps moving at the finger's recent
-//      speed, for as long as this connection's gaps have shown to be normal, and the next real movement has that
-//      already-given amount taken out. The cursor never lags the plain method and never moves backwards to correct
-//      itself. The only cost is that when the finger stops, the cursor can have run ahead by as much as it moves in
-//      one normal gap.
+//   2. Smoothing, ported from PadForge's touchpad-to-mouse "ball": JSM is polled faster than the touchpad reports,
+//      and over Bluetooth the reports also arrive in bursts. So the cursor is moved by the finger's recent SPEED (the
+//      mean of the last ten step speeds) on every tick, not by the steps themselves, and that speed keeps driving the
+//      cursor across a gap in the reports. Fast, deliberate movement is bridged for up to the bridge limit; slow,
+//      jitter-scale movement only for a gap and a half, so a settling finger does not creep. The cursor can run on a
+//      little when the finger stops, by at most the speed times the hold.
 //   3. Trackpad response (optional): a speed-dependent gain ported from libinput's touchpad acceleration curve (the
 //      same one PadForge's "Trackpad" mode uses). Slow movement is scaled down for fine control and fast flicks are
 //      scaled up, so a flick can cross the screen.
@@ -44,9 +43,6 @@ public:
 		float bridgeLimit = 0.025f;      // seconds: the longest movement is carried on without new data
 	};
 
-	// Set once at startup (JSM_TOUCH_STATS) to print how regularly the touchpad reports.
-	static inline bool statsEnabled = false;
-
 	// dx and dy are the finger's movement since the previous tick (0 when no new data arrived).
 	// Returns the movement to apply this tick.
 	Move oneFinger(float dx, float dy, Clock::time_point now, const Options &options)
@@ -55,15 +51,14 @@ public:
 		coasting = false;
 		bridgeCeiling = options.bridgeLimit;
 		const Move step = restGate(dx, dy, now, options.restRadius);
-		Move out = advance(step, now, options.smoothing);
-		if (options.trackpad && interval > 0.f && (out.x != 0.f || out.y != 0.f)) // no gain until a speed is known
+		const float minLiftSpeed = MIN_LIFT_WIDTHS_PER_SECOND * options.padWidthUnits;
+		Move out = advance(step, now, options.smoothing, minLiftSpeed);
+		if (options.trackpad && sampleCount > 0 && (out.x != 0.f || out.y != 0.f)) // no gain until a speed is known
 		{
 			const float gain = trackpadGain(std::hypot(velX, velY), options);
 			out.x *= gain;
 			out.y *= gain;
 		}
-		if (statsEnabled)
-			recordTick(out, now);
 		return out;
 	}
 
@@ -139,6 +134,11 @@ public:
 		gateClockRunning = false;
 	}
 
+	// For the touchpad recorder.
+	bool isCoasting() const { return coasting; }
+	bool coastIsPending() const { return pendingCoast; }
+	float scrollCoastSpeed() const { return coastSpeed; }
+
 	void lift()
 	{
 		stopCursor();
@@ -172,20 +172,17 @@ public:
 	}
 
 private:
-	// Seconds without new data after which the finger counts as paused.
-	static constexpr float MAX_GAP = 0.08f;
-	// After this long without new data a prediction is forgotten instead of being taken out of the next report.
-	static constexpr float FORGET_AFTER = 0.05f;
-	// How strongly each new speed measurement replaces the running one.
-	static constexpr float VELOCITY_BLEND = 0.35f;
-	static constexpr float INTERVAL_BLEND = 0.2f;
-	// How long past the usual step interval movement is predicted, at least.
-	static constexpr float PREDICT_WINDOW = 1.25f;
-	// How fast the longest recent gap is forgotten. (The longest movement is carried on without new data is
-	// Options::bridgeLimit; PadForge uses 25 ms.)
-	static constexpr float GAP_FORGET = 0.01f;
-	// A last step smaller than this (touchpad units) is not treated as deliberate movement, so it is not carried on.
-	static constexpr float REAL_MOTION_STEP = 2.f;
+	// The step speed is the mean of this many recent steps (PadForge and sc-controller use ten).
+	static constexpr int SPEED_SAMPLES = 10;
+	// The time between steps is clamped to this range, so one dropped report or a stall cannot turn a step into a spike
+	// or a crawl.
+	static constexpr float MIN_REPORT_SECONDS = 0.002f;
+	static constexpr float MAX_REPORT_SECONDS = 0.030f;
+	// Movement at or above this speed (pad widths per second; about 20 mm/s on a 69 mm pad) counts as deliberate and is
+	// bridged for the full bridge limit. Slower, jitter-scale movement is bridged only for a gap and a half, at least
+	// MIN_HOLD, which stops a settling fingertip from creeping.
+	static constexpr float MIN_LIFT_WIDTHS_PER_SECOND = 0.286f;
+	static constexpr float MIN_HOLD = 0.004f;
 	// Rest gate: how quickly net movement is forgotten, and the fraction of the radius below which the finger counts
 	// as resting again.
 	static constexpr float REST_MEMORY = 0.12f;
@@ -201,27 +198,6 @@ private:
 	static float seconds(Clock::duration d)
 	{
 		return std::chrono::duration<float>(d).count();
-	}
-
-	// Real movement arrived on one axis. Returns what still has to be moved after taking out what was already given
-	// ahead of time. Never negative for forward movement: if more was given than arrived, the surplus is kept and
-	// counted against the next prediction instead of moving the cursor backwards.
-	static float settle(float real, float &predicted)
-	{
-		if (predicted != 0.f && (real > 0.f) == (predicted > 0.f) && real != 0.f)
-		{
-			if (std::fabs(real) >= std::fabs(predicted))
-			{
-				const float out = real - predicted;
-				predicted = 0.f;
-				return out;
-			}
-			predicted -= real; // given too much already: hold the surplus, move nothing now
-			return 0.f;
-		}
-		const float out = real - predicted; // no prediction, or the finger reversed: a genuine correction
-		predicted = 0.f;
-		return out;
 	}
 
 	Move restGate(float dx, float dy, Clock::time_point now, float radius)
@@ -261,83 +237,70 @@ private:
 	void resetPrediction()
 	{
 		tracking = false;
-		predX = predY = velX = velY = lastDx = lastDy = interval = recentMaxGap = 0.f;
+		velX = velY = intervalEma = 0.f;
+		sampleCount = sampleNext = 0;
 	}
 
-	// How long movement is predicted without new data: at least a little past the usual step interval, and for
-	// deliberate movement as long as the longest recent gap, up to the bridge limit.
-	float holdWindow() const
+	void pushSample(float vx, float vy)
 	{
-		const float usual = interval * PREDICT_WINDOW;
-		if (std::hypot(lastDx, lastDy) < REAL_MOTION_STEP)
-			return usual;
-		return std::min(std::max(usual, 1.15f * recentMaxGap), std::max(usual, bridgeCeiling));
+		samplesX[sampleNext] = vx;
+		samplesY[sampleNext] = vy;
+		sampleNext = (sampleNext + 1) % SPEED_SAMPLES;
+		if (sampleCount < SPEED_SAMPLES)
+			++sampleCount;
 	}
 
-	Move advance(Move step, Clock::time_point now, bool smoothing)
+	void meanSpeed()
+	{
+		float sx = 0.f, sy = 0.f;
+		for (int i = 0; i < sampleCount; ++i)
+		{
+			sx += samplesX[i];
+			sy += samplesY[i];
+		}
+		velX = sampleCount > 0 ? sx / static_cast<float>(sampleCount) : 0.f;
+		velY = sampleCount > 0 ? sy / static_cast<float>(sampleCount) : 0.f;
+	}
+
+	Move advance(Move step, Clock::time_point now, bool smoothing, float minLiftSpeed)
 	{
 		const float tick = tracking ? seconds(now - lastTick) : 0.f;
 		lastTick = now;
 		if (!tracking)
 		{
 			tracking = true;
-			lastChange = now;
-			return step; // first sample: nothing to predict from yet
+			lastReport = now;
+			return step; // first sample: nothing to go on yet
 		}
 
+		const float ceiling = std::max(bridgeCeiling, MIN_HOLD);
 		if (step.x != 0.f || step.y != 0.f)
 		{
-			const float gap = seconds(now - lastChange);
-			lastChange = now;
-			const Move out{ settle(step.x, predX), settle(step.y, predY) };
-			if (statsEnabled && gap > 0.f)
-				recordGap(gap);
-			if (gap <= 0.f || gap > MAX_GAP)
-			{
-				// A pause, or the first movement after one: no usable speed.
-				interval = recentMaxGap = 0.f;
-				velX = velY = 0.f;
-				lastDx = lastDy = 0.f;
-				return out;
-			}
-			const float sx = step.x / gap;
-			const float sy = step.y / gap;
-			if (interval > 0.f)
-			{
-				velX += (sx - velX) * VELOCITY_BLEND;
-				velY += (sy - velY) * VELOCITY_BLEND;
-				interval += (gap - interval) * INTERVAL_BLEND;
-				recentMaxGap += (interval - recentMaxGap) * GAP_FORGET;
-				recentMaxGap = std::max(recentMaxGap, gap);
-			}
-			else
-			{
-				velX = sx;
-				velY = sy;
-				interval = recentMaxGap = gap;
-			}
-			lastDx = step.x;
-			lastDy = step.y;
-			return out;
+			const float interval = std::clamp(seconds(now - lastReport), MIN_REPORT_SECONDS, MAX_REPORT_SECONDS);
+			intervalEma = intervalEma <= 0.f ? interval : 0.7f * intervalEma + 0.3f * interval;
+			pushSample(step.x / interval, step.y / interval);
+			lastReport = now;
+			meanSpeed();
+			return smoothing ? Move{ velX * tick, velY * tick } : step;
 		}
 
-		// No new data this tick.
-		const float since = seconds(now - lastChange);
-		if (smoothing && interval > 0.f && since <= holdWindow())
+		// No new data this tick. Keep going at the recent speed while the pad is only overdue, not while the finger
+		// has stopped.
+		if (velX != 0.f || velY != 0.f)
 		{
-			const Move predicted{ velX * tick, velY * tick };
-			predX += predicted.x;
-			predY += predicted.y;
-			return predicted;
+			const float since = seconds(now - lastReport);
+			const float speed = std::hypot(velX, velY);
+			const float hold = speed >= minLiftSpeed
+			                     ? ceiling
+			                     : (intervalEma > 0.f ? std::clamp(intervalEma * 1.5f, MIN_HOLD, ceiling) : ceiling);
+			if (since > hold)
+			{
+				velX = velY = 0.f;
+				if (since > ceiling)
+					sampleCount = sampleNext = 0; // really resting: a stale speed must not come back
+			}
 		}
-		// Past the hold window: stop predicting, but keep what was already given on record for a while, because a
-		// late report still contains that movement and must have it taken out. After a real pause it is forgotten, so
-		// a stop is not followed by a surprise correction when the finger moves again.
-		if (since > FORGET_AFTER)
-			predX = predY = 0.f;
-		if (since > MAX_GAP)
-			velX = velY = 0.f;
-		return {};
+		return smoothing ? Move{ velX * tick, velY * tick } : Move{};
 	}
 
 	// The two-finger scroll ended (a finger lifted): remember its speed, so inertia can start if the other finger
@@ -356,39 +319,6 @@ private:
 		wholeCarry = unitCarry = 0.f;
 	}
 
-	// --- diagnostics ---
-	void recordGap(float gap)
-	{
-		statGapSum += gap;
-		statGapMax = std::max(statGapMax, gap);
-		++statChanges;
-		const float ms = gap * 1000.f;
-		++statBucket[ms <= 2.f ? 0 : ms <= 4.f ? 1 : ms <= 6.f ? 2 : ms <= 8.f ? 3 : ms <= 12.f ? 4 : ms <= 20.f ? 5 : 6];
-	}
-
-	void recordTick(const Move &out, Clock::time_point now)
-	{
-		statBiggestStep = std::max(statBiggestStep, std::hypot(out.x, out.y));
-		if (statStart == Clock::time_point{})
-			statStart = now;
-		if (seconds(now - statStart) < 5.f)
-			return;
-		if (statChanges > 0)
-		{
-			std::cout << "[touchpad stats, 5 s] reports/s " << static_cast<int>(statChanges / 5)
-			          << " | gap between reports (ms): avg " << statGapSum / static_cast<float>(statChanges) * 1000.f
-			          << ", longest " << statGapMax * 1000.f << " | how many: <=2 ms " << statBucket[0] << ", <=4 "
-			          << statBucket[1] << ", <=6 " << statBucket[2] << ", <=8 " << statBucket[3] << ", <=12 "
-			          << statBucket[4] << ", <=20 " << statBucket[5] << ", more " << statBucket[6]
-			          << " | biggest single move " << statBiggestStep << "\n";
-		}
-		statGapSum = statGapMax = statBiggestStep = 0.f;
-		statChanges = 0;
-		for (int &b : statBucket)
-			b = 0;
-		statStart = now;
-	}
-
 	// rest gate
 	bool gateOpen = false;
 	bool gateClockRunning = false;
@@ -398,14 +328,15 @@ private:
 
 	// smoothing and speed
 	bool tracking = false;
-	Clock::time_point lastChange{};
+	Clock::time_point lastReport{};
 	Clock::time_point lastTick{};
-	float velX = 0.f, velY = 0.f;     // finger speed, in movement units per second
-	float lastDx = 0.f, lastDy = 0.f; // the last real step
-	float predX = 0.f, predY = 0.f;   // movement already given ahead of the real data
-	float interval = 0.f;             // usual time between steps, in seconds
-	float recentMaxGap = 0.f;         // the longest recent time between steps, fading slowly
-	float bridgeCeiling = 0.025f;     // Options::bridgeLimit as last given
+	float velX = 0.f, velY = 0.f; // finger speed, in movement units per second
+	float intervalEma = 0.f;      // usual time between steps, in seconds
+	float bridgeCeiling = 0.025f; // Options::bridgeLimit as last given
+	float samplesX[SPEED_SAMPLES] = {};
+	float samplesY[SPEED_SAMPLES] = {};
+	int sampleCount = 0;
+	int sampleNext = 0;
 
 	// scroll
 	bool scrollActive = false;
@@ -419,10 +350,4 @@ private:
 	float coastSpeed = 0.f; // notches per second
 	float wholeCarry = 0.f;
 	float unitCarry = 0.f;
-
-	// diagnostics
-	Clock::time_point statStart{};
-	float statGapSum = 0.f, statGapMax = 0.f, statBiggestStep = 0.f;
-	int statChanges = 0;
-	int statBucket[7] = {};
 };

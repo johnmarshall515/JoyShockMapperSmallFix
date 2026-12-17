@@ -1,4 +1,5 @@
 #include "JoyShockMapper.h"
+#include <fstream>
 #include "JSMVersion.h"
 #include "DigitalButton.h"
 #include "InputHelpers.h"
@@ -171,6 +172,41 @@ struct TOUCH_POINT
 //	}
 // }
 
+// TOUCHPAD_RECORD = ON writes what the touchpad does, tick by tick, to touchpad_trace.csv in JSM's folder, so that
+// touchpad problems can be studied from a real recording. TOUCHPAD_RECORD = OFF (or 100000 rows) stops it.
+static ofstream touchTrace;
+static bool touchTraceOn = false;
+static chrono::steady_clock::time_point touchTraceStart;
+static chrono::steady_clock::time_point touchTraceLastTouch;
+static int touchTraceRows = 0;
+
+static void onTouchpadRecordChange(Switch newValue)
+{
+	if (newValue == Switch::ON && !touchTraceOn)
+	{
+		const auto path = filesystem::current_path() / "touchpad_trace.csv";
+		touchTrace.open(path);
+		if (!touchTrace)
+		{
+			CERR << "Could not create " << path.string() << "\n";
+			return;
+		}
+		touchTrace << "ms,t0_down,t0_x,t0_y,t1_down,t1_x,t1_y,t0_move_x,t0_move_y,t1_move_x,t1_move_y,cursor_x,cursor_y,scroll_notches,"
+		              "coasting,coast_pending,coast_speed\n";
+		touchTraceStart = chrono::steady_clock::now();
+		touchTraceLastTouch = touchTraceStart - chrono::seconds(10);
+		touchTraceRows = 0;
+		touchTraceOn = true;
+		COUT << "Recording the touchpad to " << path.string() << ". Use the touchpad the way that goes wrong, then enter TOUCHPAD_RECORD = OFF.\n";
+	}
+	else if (newValue == Switch::OFF && touchTraceOn)
+	{
+		touchTraceOn = false;
+		touchTrace.close();
+		COUT << "Touchpad recording saved (" << touchTraceRows << " rows).\n";
+	}
+}
+
 void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, float delta_time)
 {
 	shared_ptr<JoyShock> js;
@@ -291,13 +327,12 @@ void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, fl
 		//	js->_touchScrollY.reset(js->_timeNow);
 		//  if (point0.isDown() ^ point1.isDown()) // XOR
 		static unordered_map<int, TouchpadMotion> touchpadMotion; // one per controller, guarded by callback_lock
-		static const bool touchStats = (TouchpadMotion::statsEnabled = std::getenv("JSM_TOUCH_STATS") != nullptr); // prints how regularly the touchpad reports
-		(void)touchStats;
 		TouchpadMotion &motion = touchpadMotion[jcHandle];
 		const auto now = chrono::steady_clock::now();
 		const float scrollSens = js->getSetting(SettingID::TOUCHPAD_SCROLL_SENS);
 		const float inertia = scrollSens != 0.f ? js->getSetting(SettingID::TOUCHPAD_SCROLL_INERTIA) : 0.f;
 		float scrollNotches = 0.f; // this tick's scroll, in notches; positive scrolls up
+		float cursorX = 0.f, cursorY = 0.f; // this tick's cursor movement, for the recording
 		if (point0.isDown() && point1.isDown() && scrollSens != 0.f)
 		{
 			// Two fingers scroll. Only movement while the same two fingers stay down counts.
@@ -318,11 +353,29 @@ void touchCallback(int jcHandle, TOUCH_STATE newState, TOUCH_STATE prevState, fl
 			options.padWidthUnits = tpSize.x();
 			options.bridgeLimit = js->getSetting(SettingID::TOUCHPAD_BRIDGE_LIMIT) / 1000.f;
 			const auto move = motion.oneFinger(downPoint->movX, downPoint->movY, now, options);
+			cursorX = move.x;
+			cursorY = move.y;
 			moveMouse(move.x * sens.x(), move.y * sens.y());
 		}
 		else
 		{
 			scrollNotches = motion.fingersUp(now, inertia); // the scroll coasting to a stop, if one was going
+		}
+		if (touchTraceOn)
+		{
+			if (point0.isDown() || point1.isDown())
+				touchTraceLastTouch = now;
+			// Only while something is happening: a finger is down, or one was in the last second and a half.
+			if (chrono::duration<float>(now - touchTraceLastTouch).count() < 1.5f)
+			{
+				touchTrace << chrono::duration<float, milli>(now - touchTraceStart).count() << ',' << point0.isDown() << ','
+				           << point0.posX << ',' << point0.posY << ',' << point1.isDown() << ',' << point1.posX << ','
+				           << point1.posY << ',' << point0.movX << ',' << point0.movY << ',' << point1.movX << ','
+				           << point1.movY << ',' << cursorX << ',' << cursorY << ',' << scrollNotches << ','
+				           << motion.isCoasting() << ',' << motion.coastIsPending() << ',' << motion.scrollCoastSpeed() << '\n';
+				if (++touchTraceRows >= 100000)
+					onTouchpadRecordChange(Switch::OFF);
+			}
 		}
 		if (scrollNotches != 0.f)
 		{
@@ -3453,7 +3506,7 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	touchpad_smoothing->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
 	SettingsManager::add(touchpad_smoothing);
 	commandRegistry->add((new JSMAssignment<Switch>(*touchpad_smoothing))
-	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, the touchpad reports less often than JoyShockMapper reads it, so the cursor can move in bursts. When ON, JoyShockMapper keeps the cursor moving at the finger's recent speed between reports and corrects it with the next report. This adds no delay; the cursor can run ahead of a stopping finger by at most one touchpad step. Set OFF for the plain movement."));
+	                       ->setHelp("In TOUCHPAD_MODE = MOUSE, the touchpad reports less often than JoyShockMapper reads it, and over Bluetooth the reports come in bursts, so the cursor can move in jerks. When ON (the default), the cursor is moved by the finger's recent speed on every tick instead of by each report's step, as PadForge does, which is much smoother. It adds about a millisecond or two of lag, and see TOUCHPAD_BRIDGE_LIMIT for what happens when the finger stops. Set OFF for the plain movement."));
 
 	auto touchpad_rest_radius = new JSMSetting<float>(SettingID::TOUCHPAD_REST_RADIUS, 4.f);
 	touchpad_rest_radius->setFilter(&filterFloat);
@@ -3477,7 +3530,7 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	touchpad_bridge_limit->setFilter(&filterFloat);
 	SettingsManager::add(touchpad_bridge_limit);
 	commandRegistry->add((new JSMAssignment<float>(*touchpad_bridge_limit))
-	                       ->setHelp("Used by TOUCHPAD_SMOOTHING. Over Bluetooth the touchpad sometimes goes quiet for ten milliseconds or more and then reports in one go. To avoid a stutter, the cursor keeps moving at the finger's recent speed during such a gap, for as long as this connection's gaps have been, and never longer than this many milliseconds. The cost is that when your finger really stops, the cursor can run on a little further. Lower it if the cursor overshoots when you stop; raise it if it still stutters. 0 only carries movement across a normal gap. Default is 25."));
+	                       ->setHelp("Used by TOUCHPAD_SMOOTHING. Over Bluetooth the touchpad sometimes goes quiet for ten milliseconds or more and then reports in one go. To avoid a stutter, the cursor keeps moving at the finger's recent speed while the touchpad is quiet: for up to this many milliseconds during fast, deliberate movement, and for only a gap and a half during slow movement, so a settling finger does not creep. The cost is that when your finger really stops during fast movement, the cursor can run on a little further. Lower it if the cursor overshoots when you stop; raise it if it still stutters. Default is 25, which is what PadForge uses."));
 
 	auto touchpad_scroll_smooth = new JSMSetting<Switch>(SettingID::TOUCHPAD_SCROLL_SMOOTH, Switch::ON);
 	touchpad_scroll_smooth->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
@@ -3490,6 +3543,13 @@ void initJsmSettings(CmdRegistry *commandRegistry)
 	SettingsManager::add(touchpad_scroll_inertia);
 	commandRegistry->add((new JSMAssignment<float>(*touchpad_scroll_inertia))
 	                       ->setHelp("When you lift your fingers from a two-finger scroll, the scrolling carries on and slows to a stop, like a laptop trackpad. This is how long that takes to slow down, in seconds (larger values coast further). Touching the pad again stops it. 0 turns it off. Default is 0.35."));
+
+	auto touchpad_record = new JSMVariable<Switch>(Switch::OFF);
+	touchpad_record->setFilter(&filterInvalidValue<Switch, Switch::INVALID>);
+	touchpad_record->addOnChangeListener(&onTouchpadRecordChange);
+	SettingsManager::add(SettingID::TOUCHPAD_RECORD, touchpad_record);
+	commandRegistry->add((new JSMAssignment<Switch>("TOUCHPAD_RECORD", *touchpad_record))
+	                       ->setHelp("Enter TOUCHPAD_RECORD = ON, use the touchpad the way that goes wrong, then enter TOUCHPAD_RECORD = OFF. This saves what the touchpad did, tick by tick, to touchpad_trace.csv in JoyShockMapper's folder, for studying touchpad problems. Default is OFF."));
 
 	auto tick_time = new JSMSetting<float>(SettingID::TICK_TIME, 3);
 	tick_time->setFilter(&filterTickTime);
